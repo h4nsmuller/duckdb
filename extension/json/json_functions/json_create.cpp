@@ -1627,7 +1627,7 @@ ScalarFunctionSet JSONFunctions::GetRowToJSONFunction() {
 
 struct NestedToJSONCastData : public BoundCastData {
 public:
-	explicit NestedToJSONCastData(Context &context_p) : context(context_p) {
+	explicit NestedToJSONCastData(optional_ptr<Context> context_p) : context(context_p) {
 	}
 
 	unique_ptr<BoundCastData> Copy() const override {
@@ -1637,7 +1637,8 @@ public:
 	}
 
 public:
-	Context &context;
+	//! The services of the session the cast was bound in - only set for a cast that depends on its settings
+	optional_ptr<Context> context;
 	StructNames const_struct_names;
 };
 
@@ -1649,18 +1650,23 @@ static bool AnyToJSONCast(Vector &source, Vector &result, idx_t count, CastParam
 	const auto &names = cast_data.const_struct_names;
 
 	JSONCopyFormatOptions options;
-	options.context = cast_data.context;
-	options.geometry_format = ClientGeometryFormat(cast_data.context);
+	if (cast_data.context) {
+		options.context = cast_data.context;
+		options.geometry_format = ClientGeometryFormat(*cast_data.context);
+	}
 	ToJSONFunctionInternal(names, source, count, result, alc, options);
 	return true;
 }
 
 static BoundCastInfo AnyToJSONCastBind(BindCastInput &input, const LogicalType &source, const LogicalType &target) {
-	auto cast_data = make_uniq<NestedToJSONCastData>(input.GetContext());
-	GetJSONType(cast_data->const_struct_names, source);
+	// a cast that does not depend on settings can outlive the session it was bound in, e.g. as part of an index key
+	optional_ptr<Context> context;
 	if (JSONTextDependsOnSettings(source)) {
 		input.stability = FunctionStability::CONSISTENT_WITHIN_QUERY;
+		context = input.GetContext();
 	}
+	auto cast_data = make_uniq<NestedToJSONCastData>(context);
+	GetJSONType(cast_data->const_struct_names, source);
 	return BoundCastInfo(AnyToJSONCast, std::move(cast_data), JSONFunctionLocalState::InitCastLocalState);
 }
 
