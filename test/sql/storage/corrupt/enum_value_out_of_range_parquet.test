@@ -1,0 +1,18 @@
+# name: test/sql/storage/corrupt/enum_value_out_of_range_parquet.test
+# description: Reject ENUM values beyond the values of the ENUM type when writing a Parquet file
+# group: [corrupt]
+
+require vector_size 2048
+
+require parquet
+
+# column m of t0(a INTEGER, m ENUM) has 2 values, the row a = 6 stores the value 86
+unzip data/storage/corrupt/enum_value_out_of_range.db.gz {TEST_DIR}/enum_value_out_of_range.db
+
+statement ok
+ATTACH '{TEST_DIR}/enum_value_out_of_range.db' AS enum_values (READ_ONLY)
+
+statement error
+COPY (SELECT m FROM enum_values.main.t0) TO '{TEST_DIR}/enum_value_out_of_range.parquet'
+----
+ENUM value 86 is out of range for an ENUM with 2 values

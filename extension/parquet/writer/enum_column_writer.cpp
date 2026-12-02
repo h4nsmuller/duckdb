@@ -85,6 +85,10 @@ void EnumColumnWriter::WriteEnumInternal(WriteStream &temp_writer, Vector &input
 				page_state.encoder.BeginWrite();
 				page_state.written_value = true;
 			}
+			if (ptr[r] >= page_state.seen_enum.size()) {
+				throw DataCorruptionException("ENUM value %d is out of range for an ENUM with %d values", ptr[r],
+				                              page_state.seen_enum.size());
+			}
 			page_state.encoder.WriteValue(temp_writer, ptr[r]);
 			page_state.seen_enum[ptr[r]] = true;
 		}
