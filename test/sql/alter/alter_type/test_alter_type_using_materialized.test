@@ -1,0 +1,146 @@
+# name: test/sql/alter/alter_type/test_alter_type_using_materialized.test
+# description: ALTER TYPE ... USING materializes the converted values through a helper column
+# group: [alter_type]
+
+statement ok
+ATTACH '{TEST_DIR}/alter_type_using_materialized.db' AS db1;
+
+statement ok
+USE db1;
+
+statement ok
+PRAGMA disable_checkpoint_on_shutdown;
+
+statement ok
+SET wal_autocheckpoint='1TB'
+
+statement ok
+CREATE SEQUENCE seq;
+
+statement ok
+CREATE TABLE t(k INTEGER PRIMARY KEY, i INTEGER, s VARCHAR DEFAULT 'd');
+
+statement ok
+INSERT INTO t SELECT range, range * 10, 'v' || range FROM range(5);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+DELETE FROM t WHERE k = 1;
+
+# rows of the same transaction are converted as well, and a rollback restores everything
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO t VALUES (5, 50, 'v5');
+
+statement ok
+ALTER TABLE t ALTER i TYPE VARCHAR USING 'n' || (i + nextval('seq'));
+
+query III
+SELECT * FROM t ORDER BY k;
+----
+0	n1	v0
+2	n22	v2
+3	n33	v3
+4	n44	v4
+5	n55	v5
+
+statement ok
+ROLLBACK;
+
+query III
+SELECT * FROM t ORDER BY k;
+----
+0	0	v0
+2	20	v2
+3	30	v3
+4	40	v4
+
+query I
+SELECT typeof(i) FROM t LIMIT 1;
+----
+INTEGER
+
+# nested target types
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO t VALUES (5, 50, 'v5');
+
+statement ok
+ALTER TABLE t ALTER i TYPE BIGINT[] USING [i, nextval('seq')];
+
+statement ok
+ALTER TABLE t ALTER s TYPE STRUCT(a VARCHAR, b BIGINT) USING {'a': s, 'b': nextval('seq')};
+
+statement ok
+COMMIT;
+
+query III
+SELECT * FROM t ORDER BY k;
+----
+0	[0, 6]	{'a': v0, 'b': 11}
+2	[20, 7]	{'a': v2, 'b': 12}
+3	[30, 8]	{'a': v3, 'b': 13}
+4	[40, 9]	{'a': v4, 'b': 14}
+5	[50, 10]	{'a': v5, 'b': 15}
+
+# the USING expression can refer to the column under its qualified name, and a failing conversion changes nothing
+statement error
+ALTER TABLE t ALTER k TYPE TINYINT USING t.k + 1000;
+----
+Conversion Error
+
+statement ok
+ALTER TABLE t ALTER s TYPE VARCHAR USING t.s.a || '-' || db1.main.t.k;
+
+query III
+SELECT * FROM t ORDER BY k;
+----
+0	[0, 6]	v0-0
+2	[20, 7]	v2-2
+3	[30, 8]	v3-3
+4	[40, 9]	v4-4
+5	[50, 10]	v5-5
+
+# replay the WAL
+statement ok
+USE memory;
+
+statement ok
+DETACH db1;
+
+statement ok
+ATTACH '{TEST_DIR}/alter_type_using_materialized.db' AS db1;
+
+statement ok
+USE db1;
+
+query III
+SELECT * FROM t ORDER BY k;
+----
+0	[0, 6]	v0-0
+2	[20, 7]	v2-2
+3	[30, 8]	v3-3
+4	[40, 9]	v4-4
+5	[50, 10]	v5-5
+
+query III
+SELECT column_name, data_type, column_default FROM information_schema.columns WHERE table_name = 't' ORDER BY ordinal_position;
+----
+k	INTEGER	NULL
+i	BIGINT[]	NULL
+s	VARCHAR	'd'
+
+statement error
+INSERT INTO t VALUES (3, NULL, NULL);
+----
+Duplicate key
+
+# ALTER TABLE IF EXISTS on a table that does not exist is still a no-op
+statement ok
+ALTER TABLE IF EXISTS does_not_exist ALTER i TYPE BIGINT USING i + 1;

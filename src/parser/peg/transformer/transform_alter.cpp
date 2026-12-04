@@ -29,6 +29,61 @@ static bool IsSimpleDefaultValue(const ParsedExpression &val) {
 	return constant.get().GetExpressionClass() == ExpressionClass::CONSTANT;
 }
 
+//! Name of the helper column that holds the result of a USING expression while the type of a column is changed
+static constexpr const char *ALTER_TYPE_USING_COLUMN = "__duckdb_alter_type_using";
+
+static unique_ptr<MultiStatement> TransformAndMaterializeAlterType(ChangeColumnTypeInfo &change_type) {
+	/* Here we do a workaround that consists of the following statements:
+	 *	 1. `ALTER TABLE t ADD COLUMN tmp <type>;`
+	 *	 2. `UPDATE t SET tmp = <expression>;`
+	 *	 3. `ALTER TABLE t ALTER col TYPE <type> USING tmp;`
+	 *	 4. `ALTER TABLE t DROP COLUMN tmp;`
+	 *
+	 * This workaround exists for the same reason as the one for ADD COLUMN ... DEFAULT <expression> below: the WAL
+	 * stores the ALTER with its expression, and the WAL replay runs the expression again. That gives other values
+	 * than the original run (or fails) for expressions such as NEXTVAL, RANDOM or CURRENT_TIMESTAMP, and for
+	 * expressions that depend on the connection that ran them (variables, settings, the name the database is attached
+	 * under). By doing an UPDATE in statement 2 we force materialization of the converted values, so that the only
+	 * expression the WAL replay has to run is a reference to the helper column.
+	 */
+	auto multi_statement = make_uniq<MultiStatement>();
+	auto data = change_type.GetAlterEntryData();
+	const string helper_name = ALTER_TYPE_USING_COLUMN;
+
+	// 1. `ALTER TABLE t ADD COLUMN tmp <type>;`
+	PEGTransformerFactory::AddToMultiStatement(
+	    multi_statement,
+	    make_uniq<AddColumnInfo>(data, ColumnDefinition(Identifier(helper_name), change_type.target_type),
+	                             /*if_column_not_exists=*/false, AddColumnConstraints()));
+
+	// 2. `UPDATE t SET tmp = <expression>;`
+	PEGTransformerFactory::AddUpdateToMultiStatement(multi_statement, helper_name, data, change_type.expression);
+	// unlike a DEFAULT, the USING expression refers to the columns of the table: bind it as any other UPDATE
+	auto &update_statement = multi_statement->statements.back()->Cast<UpdateStatement>();
+	update_statement.node->prioritize_table_when_binding = false;
+
+	// 3. `ALTER TABLE t ALTER col TYPE <type> USING tmp;`
+	PEGTransformerFactory::AddToMultiStatement(
+	    multi_statement, make_uniq<ChangeColumnTypeInfo>(data, change_type.column_path, change_type.target_type,
+	                                                     make_uniq<ColumnRefExpression>(Identifier(helper_name))));
+
+	// 4. `ALTER TABLE t DROP COLUMN tmp;`
+	PEGTransformerFactory::AddToMultiStatement(
+	    multi_statement, make_uniq<RemoveColumnInfo>(data, helper_name, /*if_column_exists=*/false, /*cascade=*/false));
+	return multi_statement;
+}
+
+static bool MaterializeAlterTypeExpression(const ChangeColumnTypeInfo &change_type) {
+	if (!change_type.expression) {
+		// no USING: the conversion is a cast of the column, which is bound when the ALTER runs
+		return false;
+	}
+	// The helper column needs a type, and the follow-up statements need the table and a top-level column:
+	// without a target type, with IF EXISTS or for a nested field keep the plain ALTER
+	return change_type.target_type.id() != LogicalTypeId::UNKNOWN &&
+	       change_type.if_not_found == OnEntryNotFound::THROW_EXCEPTION && change_type.column_path.size() == 1;
+}
+
 unique_ptr<SQLStatement> PEGTransformerFactory::TransformAlterStatement(PEGTransformer &transformer,
                                                                         unique_ptr<AlterInfo> alter_options) {
 	auto result = make_uniq<AlterStatement>();
@@ -37,6 +92,13 @@ unique_ptr<SQLStatement> PEGTransformerFactory::TransformAlterStatement(PEGTrans
 		return std::move(result);
 	}
 	auto &alter_table = result->info->Cast<AlterTableInfo>();
+	if (alter_table.alter_table_type == AlterTableType::ALTER_COLUMN_TYPE) {
+		auto &change_type = alter_table.Cast<ChangeColumnTypeInfo>();
+		if (!MaterializeAlterTypeExpression(change_type)) {
+			return std::move(result);
+		}
+		return TransformAndMaterializeAlterType(change_type);
+	}
 	if (alter_table.alter_table_type != AlterTableType::ADD_COLUMN) {
 		return std::move(result);
 	}

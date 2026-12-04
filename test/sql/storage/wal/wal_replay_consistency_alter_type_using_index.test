@@ -1,0 +1,61 @@
+# name: test/sql/storage/wal/wal_replay_consistency_alter_type_using_index.test
+# description: WAL replay of ALTER TYPE ... USING nextval followed by ADD PRIMARY KEY: the index fits the replayed rows
+# group: [wal]
+
+require skip_reload
+
+load {TEST_DIR}/wal_replay_consistency_alter_type_using_index.db
+
+statement ok
+PRAGMA disable_checkpoint_on_shutdown;
+
+statement ok
+SET wal_autocheckpoint='1TB'
+
+statement ok
+CREATE SEQUENCE seq;
+
+statement ok
+CREATE TABLE t(i INTEGER, j INTEGER);
+
+statement ok
+INSERT INTO t VALUES (10, 100), (20, 200), (30, 300);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+ALTER TABLE t ALTER i TYPE BIGINT USING nextval('seq');
+
+statement ok
+ALTER TABLE t ADD PRIMARY KEY (i);
+
+# replay the WAL
+restart
+
+statement ok
+PRAGMA disable_checkpoint_on_shutdown;
+
+statement ok
+SET wal_autocheckpoint='1TB'
+
+# the PRIMARY KEY refuses a copy of an existing row
+statement error
+INSERT INTO t SELECT i, j FROM t WHERE j = 100;
+----
+Duplicate key
+
+# every row is found through its key
+query I
+SELECT count(*) FROM t a WHERE EXISTS (SELECT 1 FROM t b WHERE b.i = a.i);
+----
+3
+
+statement ok
+DELETE FROM t WHERE j = 300;
+
+query II
+SELECT i, j FROM t ORDER BY j;
+----
+1	100
+2	200

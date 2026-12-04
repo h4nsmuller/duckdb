@@ -20,22 +20,22 @@ SELECT * FROM tbl ORDER BY ALL;
 
 # referencing a column inside the lambda is not supported
 statement error
-ALTER TABLE tbl ALTER b TYPE BIGINT USING list_sum(list_transform(l, lambda x: x + b));
+ALTER TABLE tbl ALTER b TYPE USING list_sum(list_transform(l, lambda x: x + b));
 ----
 <REGEX>:Not implemented Error.*Lambda functions that capture a column.*
 
 statement error
-ALTER TABLE tbl ALTER a TYPE BIGINT USING list_sum(list_transform([10, 20], lambda x: x + b));
+ALTER TABLE tbl ALTER a TYPE USING list_sum(list_transform([10, 20], lambda x: x + b));
 ----
 <REGEX>:Not implemented Error.*Lambda functions that capture a column.*
 
 statement error
-ALTER TABLE tbl ALTER a TYPE BIGINT USING list_sum(list_transform([10, 20], lambda x: x + tbl.b));
+ALTER TABLE tbl ALTER a TYPE USING list_sum(list_transform([10, 20], lambda x: x + tbl.b));
 ----
 <REGEX>:Not implemented Error.*Lambda functions that capture a column.*
 
 statement error
-ALTER TABLE tbl ALTER a TYPE BIGINT USING list_sum(list_transform(l, lambda x: list_sum(list_transform(l, lambda y: x + y + b))));
+ALTER TABLE tbl ALTER a TYPE USING list_sum(list_transform(l, lambda x: list_sum(list_transform(l, lambda y: x + y + b))));
 ----
 <REGEX>:Not implemented Error.*Lambda functions that capture a column.*
 
@@ -109,27 +109,27 @@ SELECT * FROM forms;
 
 # a column of the table inside a lambda is still a capture, qualified or not
 statement error
-ALTER TABLE forms ALTER v TYPE INTEGER[] USING list_transform(v, lambda x: x.a + k);
+ALTER TABLE forms ALTER v TYPE USING list_transform(v, lambda x: x.a + k);
 ----
 <REGEX>:Not implemented Error.*Lambda functions that capture a column.*
 
 statement error
-ALTER TABLE forms ALTER v TYPE INTEGER[] USING list_transform(v, lambda x: x.a + forms.k);
+ALTER TABLE forms ALTER v TYPE USING list_transform(v, lambda x: x.a + forms.k);
 ----
 <REGEX>:Not implemented Error.*Lambda functions that capture a column.*
 
 statement error
-ALTER TABLE forms ALTER v TYPE INTEGER[] USING list_transform([1], lambda x: forms.v[1].a);
+ALTER TABLE forms ALTER v TYPE USING list_transform([1], lambda x: forms.v[1].a);
 ----
 <REGEX>:Not implemented Error.*Lambda functions that capture a column.*
 
 statement error
-ALTER TABLE forms ALTER v TYPE INTEGER[] USING list_transform(v, lambda x: list_transform([1], lambda y: y + k));
+ALTER TABLE forms ALTER v TYPE USING list_transform(v, lambda x: list_transform([1], lambda y: y + k));
 ----
 <REGEX>:Not implemented Error.*Lambda functions that capture a column.*
 
 statement error
-ALTER TABLE forms ALTER k TYPE INTEGER USING list_reduce(list_transform(v, lambda x: x.a), lambda acc, x: acc + x + k);
+ALTER TABLE forms ALTER k TYPE USING list_reduce(list_transform(v, lambda x: x.a), lambda acc, x: acc + x + k);
 ----
 <REGEX>:Not implemented Error.*Lambda functions that capture a column.*
 
@@ -141,3 +141,13 @@ query II
 SELECT * FROM forms;
 ----
 [{'a': 5}, {'a': 9}]	14
+
+# with a target type the USING expression is materialized by an UPDATE, where a lambda can capture a column
+statement ok
+ALTER TABLE tbl ALTER b TYPE BIGINT USING list_sum(list_transform(l, lambda x: x + b));
+
+query III
+SELECT * FROM tbl ORDER BY ALL;
+----
+8	7	[1, 2]
+10	7	[3]

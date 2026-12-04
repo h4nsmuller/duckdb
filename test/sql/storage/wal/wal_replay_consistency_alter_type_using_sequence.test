@@ -1,0 +1,70 @@
+# name: test/sql/storage/wal/wal_replay_consistency_alter_type_using_sequence.test
+# description: WAL replay of ALTER TYPE ... USING nextval keeps the values of the original run
+# group: [wal]
+
+require skip_reload
+
+load {TEST_DIR}/wal_replay_consistency_alter_type_using_sequence.db
+
+statement ok
+PRAGMA disable_checkpoint_on_shutdown;
+
+statement ok
+SET wal_autocheckpoint='1TB'
+
+statement ok
+CREATE SEQUENCE seq;
+
+statement ok
+CREATE TABLE t(i INTEGER, j INTEGER);
+
+statement ok
+INSERT INTO t VALUES (10, 100), (20, 200), (30, 300);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+ALTER TABLE t ALTER i TYPE BIGINT USING nextval('seq');
+
+statement ok
+INSERT INTO t VALUES (nextval('seq'), 400), (nextval('seq'), 500);
+
+query II
+SELECT i, j FROM t ORDER BY j;
+----
+1	100
+2	200
+3	300
+4	400
+5	500
+
+# replay the WAL
+restart
+
+statement ok
+PRAGMA disable_checkpoint_on_shutdown;
+
+statement ok
+SET wal_autocheckpoint='1TB'
+
+query II
+SELECT i, j FROM t ORDER BY j;
+----
+1	100
+2	200
+3	300
+4	400
+5	500
+
+query I
+SELECT nextval('seq');
+----
+6
+
+# the helper column of the conversion is gone
+query II
+SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 't' ORDER BY ordinal_position;
+----
+i	BIGINT
+j	INTEGER
