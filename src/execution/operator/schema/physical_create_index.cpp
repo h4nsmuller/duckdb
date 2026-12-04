@@ -195,6 +195,12 @@ SinkFinalizeType PhysicalCreateIndex::Finalize(Pipeline &pipeline, Event &event,
 		// Existing transaction-local rows are verified when committing, so we only add a delete index.
 		index_entry->InitializeLocalDeleteIndex(local_table_storage->GetDeleteIndexes());
 	}
+	// Connections that share the transaction can write to its undo buffer while it is read.
+	if (index_entry->IsUnique() && !context.transaction.IsInSharedTransaction()) {
+		// The build scanned the rows that the transaction deleted before, and their keys leave the index when the
+		// transaction commits: until then, the delete index frees them for the transaction itself.
+		target.AppendDeletedRowsToDeleteIndex(context, transaction, *index_entry);
+	}
 
 	return SinkFinalizeType::READY;
 }

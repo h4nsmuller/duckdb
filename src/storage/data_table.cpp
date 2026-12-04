@@ -1399,6 +1399,62 @@ void DataTable::RemoveFromIndexes(Context &context, Vector &row_identifiers, idx
 	                              bound);
 }
 
+void DataTable::AppendDeletedRowsToDeleteIndex(ClientContext &context, DuckTransaction &transaction,
+                                               const IndexEntry &index_entry) {
+	auto deleted_rows = transaction.GetDeletedRows(*info);
+	if (deleted_rows.empty()) {
+		return;
+	}
+	// GetIndexes creates the transaction-local storage, and with it the delete index, if there is none yet.
+	auto &local_storage = LocalStorage::Get(transaction);
+	local_storage.GetIndexes(context.GetContext(), *this);
+	auto delete_entry = local_storage.GetStorage(*this)->GetDeleteIndexes().FindEntry(index_entry);
+	if (!delete_entry) {
+		// only indexes that support delta indexes have a delete index
+		return;
+	}
+
+	// Fetch the indexed columns and the row ids, since Fetch skips rows that are no longer visible.
+	auto index_info = index_entry.GetStorageInfo();
+	vector<column_t> indexed_columns(index_info.column_set.begin(), index_info.column_set.end());
+	std::sort(indexed_columns.begin(), indexed_columns.end());
+	auto types = GetTypes();
+	vector<StorageIndex> column_ids;
+	vector<LogicalType> column_types;
+	for (auto &col : indexed_columns) {
+		column_ids.emplace_back(col);
+		column_types.push_back(types[col]);
+	}
+	column_ids.emplace_back(COLUMN_IDENTIFIER_ROW_ID);
+	column_types.push_back(LogicalType::ROW_TYPE);
+
+	DataChunk fetch_chunk;
+	fetch_chunk.Initialize(Allocator::Get(db), column_types);
+	for (idx_t offset = 0; offset < deleted_rows.size(); offset += STANDARD_VECTOR_SIZE) {
+		auto count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, deleted_rows.size() - offset);
+		Vector row_ids(LogicalType::ROW_TYPE, data_ptr_cast(deleted_rows.data() + offset), count);
+		fetch_chunk.Reset();
+		ColumnFetchState fetch_state(context);
+		FetchCommitted(fetch_chunk, column_ids, row_ids, count, fetch_state);
+		if (fetch_chunk.size() == 0) {
+			continue;
+		}
+
+		// The index reads its columns from a chunk in the layout of the table.
+		DataChunk table_chunk;
+		table_chunk.InitializeEmpty(types);
+		idx_t fetch_idx = 0;
+		for (idx_t i = 0; i < types.size(); i++) {
+			if (fetch_idx < indexed_columns.size() && indexed_columns[fetch_idx] == i) {
+				table_chunk.data[i].Reference(fetch_chunk.data[fetch_idx++]);
+			} else {
+				table_chunk.data[i].Reference(Value(types[i]), count_t(fetch_chunk.size()));
+			}
+		}
+		delete_entry->AppendToDeleteIndexes(table_chunk, fetch_chunk.data.back());
+	}
+}
+
 //===--------------------------------------------------------------------===//
 // Delete
 //===--------------------------------------------------------------------===//

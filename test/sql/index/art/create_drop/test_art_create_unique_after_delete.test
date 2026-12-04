@@ -1,0 +1,236 @@
+# name: test/sql/index/art/create_drop/test_art_create_unique_after_delete.test
+# description: A unique index or key that a transaction adds after it deleted rows of the table
+# group: [create_drop]
+
+load {TEST_DIR}/test_art_create_unique_after_delete.db
+
+statement ok
+PRAGMA enable_verification
+
+# CREATE UNIQUE INDEX after a DELETE: the deleted key is free for the transaction
+statement ok
+CREATE TABLE t1(i INTEGER);
+
+statement ok
+INSERT INTO t1 VALUES (1), (2);
+
+statement ok
+BEGIN TRANSACTION
+
+statement ok
+DELETE FROM t1 WHERE i = 1;
+
+statement ok
+CREATE UNIQUE INDEX u1 ON t1(i);
+
+statement ok
+INSERT INTO t1 VALUES (1);
+
+statement error
+INSERT INTO t1 VALUES (1);
+----
+<REGEX>:.*Constraint Error.*
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN TRANSACTION
+
+statement ok
+DELETE FROM t1 WHERE i = 1;
+
+statement ok
+CREATE UNIQUE INDEX u1 ON t1(i);
+
+statement ok
+INSERT INTO t1 VALUES (1);
+
+statement ok
+COMMIT
+
+query I
+SELECT i FROM t1 ORDER BY i
+----
+1
+2
+
+query I
+SELECT count(*) FROM t1 WHERE i = 1
+----
+1
+
+statement error
+INSERT INTO t1 VALUES (1);
+----
+<REGEX>:.*Constraint Error.*
+
+# the INSERT of the deleted key before the index is created
+statement ok
+CREATE TABLE t2(i INTEGER);
+
+statement ok
+INSERT INTO t2 VALUES (1), (2);
+
+statement ok
+BEGIN TRANSACTION
+
+statement ok
+DELETE FROM t2 WHERE i = 1;
+
+statement ok
+INSERT INTO t2 VALUES (1);
+
+statement ok
+CREATE UNIQUE INDEX u2 ON t2(i);
+
+statement ok
+COMMIT
+
+query I
+SELECT i FROM t2 ORDER BY i
+----
+1
+2
+
+statement error
+INSERT INTO t2 VALUES (1);
+----
+<REGEX>:.*Constraint Error.*
+
+# ALTER TABLE .. ADD PRIMARY KEY after a DELETE: a foreign key does not accept the deleted key
+statement ok
+CREATE TABLE p(i INTEGER);
+
+statement ok
+INSERT INTO p VALUES (1), (2);
+
+statement ok
+BEGIN TRANSACTION
+
+statement ok
+DELETE FROM p WHERE i = 1;
+
+statement ok
+ALTER TABLE p ADD PRIMARY KEY (i);
+
+statement ok
+CREATE TABLE c(i INTEGER REFERENCES p(i));
+
+statement ok
+INSERT INTO c VALUES (2);
+
+statement error
+INSERT INTO c VALUES (1);
+----
+<REGEX>:.*Constraint Error.*Violates foreign key constraint.*
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN TRANSACTION
+
+statement ok
+DELETE FROM p WHERE i = 1;
+
+statement ok
+ALTER TABLE p ADD PRIMARY KEY (i);
+
+statement ok
+CREATE TABLE c(i INTEGER REFERENCES p(i));
+
+statement ok
+INSERT INTO c VALUES (2);
+
+statement ok
+INSERT INTO p VALUES (1);
+
+statement ok
+INSERT INTO c VALUES (1);
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM c WHERE i NOT IN (SELECT i FROM p)
+----
+0
+
+# many deleted rows, a key over two columns and an expression
+statement ok
+CREATE TABLE t3 AS SELECT range AS a, range % 7 AS b, 'v' || range AS s FROM range(10000);
+
+statement ok
+BEGIN TRANSACTION
+
+statement ok
+DELETE FROM t3 WHERE a % 3 = 0;
+
+statement ok
+CREATE UNIQUE INDEX u3 ON t3(a, b);
+
+statement ok
+CREATE UNIQUE INDEX u3_expr ON t3((a + 1));
+
+statement ok
+INSERT INTO t3 SELECT range, range % 7, 'new' FROM range(10000) WHERE range % 3 = 0;
+
+statement error
+INSERT INTO t3 VALUES (1, 1, 'duplicate');
+----
+<REGEX>:.*Constraint Error.*
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN TRANSACTION
+
+statement ok
+DELETE FROM t3 WHERE a % 3 = 0;
+
+statement ok
+CREATE UNIQUE INDEX u3 ON t3(a, b);
+
+statement ok
+CREATE UNIQUE INDEX u3_expr ON t3((a + 1));
+
+statement ok
+INSERT INTO t3 SELECT range, range % 7, 'new' FROM range(10000) WHERE range % 3 = 0;
+
+statement ok
+COMMIT
+
+query III
+SELECT count(*), count(DISTINCT a), count(*) FILTER (s = 'new') FROM t3
+----
+10000	10000	3334
+
+query I
+SELECT s FROM t3 WHERE a = 9999
+----
+new
+
+restart
+
+query III
+SELECT count(*), count(DISTINCT a), count(*) FILTER (s = 'new') FROM t3
+----
+10000	10000	3334
+
+query I
+SELECT i FROM t1 ORDER BY i
+----
+1
+2
+
+statement error
+INSERT INTO t1 VALUES (1);
+----
+<REGEX>:.*Constraint Error.*
+
+statement error
+INSERT INTO t3 VALUES (3, 3, 'duplicate');
+----
+<REGEX>:.*Constraint Error.*
