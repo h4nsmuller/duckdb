@@ -295,6 +295,8 @@ void Binder::BindGeneratedColumns(BoundCreateTableInfo &info) {
 	// Create a new binder because we dont need (or want) these bindings in this scope
 	auto binder = Binder::CreateBinder(context);
 	binder->SetCatalogLookupCallback(entry_retriever.GetCallback());
+	// the expressions are resolved from the schema of the table when the columns are read, so do the same here
+	binder->SetSearchPath(info.schema.catalog, info.schema.GetSchemaPath());
 	binder->bind_context.AddGenericBinding(table_index, base.GetTableName(), names, types);
 	auto expr_binder = ExpressionBinder(*binder, context);
 	ErrorData ignore;

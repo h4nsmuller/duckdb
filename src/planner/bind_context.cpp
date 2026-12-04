@@ -4,16 +4,21 @@
 #include "duckdb/catalog/standard_entry.hpp"
 #include "duckdb/common/pair.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/operator_expression.hpp"
 #include "duckdb/parser/expression/positional_reference_expression.hpp"
 #include "duckdb/parser/expression/star_expression.hpp"
+#include "duckdb/parser/expression/type_expression.hpp"
+#include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/planner/bound_query_node.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/type_catalog_entry.hpp"
 #include "duckdb/planner/expression_binder/constant_binder.hpp"
 #include "duckdb/planner/binder.hpp"
 
@@ -197,9 +202,60 @@ vector<reference<Binding>> BindContext::GetMatchingBindings(const Identifier &co
 	return result;
 }
 
+static void QualifyGeneratedColumnName(Binder &table_binder, CatalogType type, QualifiedName &name) {
+	if (name.Path().size() != 1) {
+		// already qualified
+		return;
+	}
+	auto entry = table_binder.GetCatalogEntry(EntryLookupInfo(type, name), OnEntryNotFound::RETURN_NULL);
+	if (!entry || entry->ParentCatalog().IsSystemCatalog()) {
+		// not found, or a built-in: leave the name as it is written
+		return;
+	}
+	if (type == CatalogType::TYPE_ENTRY && entry->Cast<TypeCatalogEntry>().user_type.id() == LogicalTypeId::INVALID) {
+		return;
+	}
+	name = QualifiedName::FromCatalogSchema(entry->ParentCatalog().GetName(), entry->ParentSchema().GetSchemaPath(),
+	                                        name.Name());
+}
+
+//! Qualify the unqualified function and type names of a generated column expression with the catalog and schema
+//! they resolve to when looked up from the schema of the table
+static void QualifyGeneratedColumnNames(Binder &table_binder, ParsedExpression &expr) {
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::FUNCTION:
+		QualifyGeneratedColumnName(table_binder, CatalogType::SCALAR_FUNCTION_ENTRY,
+		                           expr.Cast<FunctionExpression>().GetQualifiedNameMutable());
+		break;
+	case ExpressionClass::CAST:
+		QualifyGeneratedColumnNames(table_binder, expr.Cast<CastExpression>().TargetTypeMutable());
+		break;
+	case ExpressionClass::TYPE: {
+		auto &type_expr = expr.Cast<TypeExpression>();
+		QualifyGeneratedColumnName(table_binder, CatalogType::TYPE_ENTRY, type_expr.GetQualifiedNameMutable());
+		for (auto &child : type_expr.GetChildren()) {
+			QualifyGeneratedColumnNames(table_binder, *child);
+		}
+		break;
+	}
+	default:
+		break;
+	}
+	ParsedExpressionIterator::EnumerateChildren(
+	    expr, [&](ParsedExpression &child) { QualifyGeneratedColumnNames(table_binder, child); });
+}
+
 unique_ptr<ParsedExpression> BindContext::ExpandGeneratedColumn(TableBinding &table_binding,
                                                                 const Identifier &column_name) {
 	auto result = table_binding.ExpandGeneratedColumn(column_name);
+	// The expansion is bound as part of the query that references the column, with the search path of that query.
+	// The expression belongs to the table: resolve the functions and types it names from the schema of the table (as
+	// is done for the query of a view), so that the column does not compute something else, or fail to bind,
+	// depending on the current schema of the reader.
+	auto &table_entry = *table_binding.GetStandardEntry();
+	auto table_binder = Binder::CreateBinder(binder.context, &binder);
+	table_binder->SetSearchPath(table_entry.ParentCatalog(), table_entry.ParentSchema().GetSchemaPath());
+	QualifyGeneratedColumnNames(*table_binder, *result);
 	result->SetAlias(column_name);
 	return result;
 }

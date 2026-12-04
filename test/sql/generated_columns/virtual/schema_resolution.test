@@ -1,0 +1,213 @@
+# name: test/sql/generated_columns/virtual/schema_resolution.test
+# description: Functions and types of a generated column are resolved from the schema of the table
+# group: [virtual]
+
+statement ok
+PRAGMA enable_verification
+
+statement ok
+CREATE SCHEMA s;
+
+statement ok
+SET schema = 's';
+
+statement ok
+CREATE MACRO add_one(x) AS x + 1;
+
+statement ok
+CREATE TYPE mood AS ENUM ('happy', 'sad');
+
+statement ok
+CREATE TABLE tbl (
+	i INTEGER,
+	j INTEGER GENERATED ALWAYS AS (add_one(i)),
+	k INTEGER GENERATED ALWAYS AS (add_one(add_one(i)) + abs(i)),
+	l AS (j * 10)
+);
+
+statement ok
+CREATE TABLE moods (v VARCHAR, m AS (v::mood), st AS ({'a': v}::STRUCT(a mood)));
+
+statement ok
+INSERT INTO tbl VALUES (1);
+
+statement ok
+INSERT INTO moods VALUES ('happy');
+
+query IIII
+SELECT * FROM tbl;
+----
+1	2	4	20
+
+statement ok
+SET schema = 'main';
+
+# the current schema has no function or type of that name
+query I
+SELECT j FROM s.tbl;
+----
+2
+
+query IIII
+SELECT * FROM s.tbl;
+----
+1	2	4	20
+
+query I
+SELECT i FROM s.tbl WHERE j = 2 AND l = 20;
+----
+1
+
+query II
+SELECT k, count(*) FROM s.tbl GROUP BY k ORDER BY k;
+----
+4	1
+
+query I
+SELECT (SELECT max(t2.j) FROM s.tbl t2 WHERE t2.i = t1.i) FROM s.tbl t1;
+----
+2
+
+query IIII
+SELECT m, typeof(m), st, typeof(st) FROM s.moods;
+----
+happy	ENUM('happy', 'sad')	{'a': happy}	STRUCT(a ENUM('happy', 'sad'))
+
+statement ok
+INSERT INTO s.tbl VALUES (3);
+
+statement ok
+DELETE FROM s.tbl WHERE j = 4;
+
+# the current schema has a function and a type of the same name that do something else
+statement ok
+CREATE MACRO add_one(x) AS x + 100;
+
+statement ok
+CREATE TYPE mood AS ENUM ('other');
+
+query I
+SELECT j FROM s.tbl;
+----
+2
+
+query IIII
+SELECT * FROM s.tbl;
+----
+1	2	4	20
+
+query I
+SELECT i FROM s.tbl WHERE j = 2;
+----
+1
+
+query I
+SELECT i FROM s.tbl WHERE j = 101;
+----
+
+statement ok
+INSERT INTO s.tbl VALUES (5);
+
+statement ok
+INSERT INTO s.moods VALUES ('sad');
+
+statement ok
+UPDATE s.tbl SET i = i + 1 WHERE j = 6;
+
+query IIII
+SELECT * FROM s.tbl ORDER BY j;
+----
+1	2	4	20
+6	7	14	70
+
+query II
+SELECT v, m FROM s.moods ORDER BY v;
+----
+happy	happy
+sad	sad
+
+# a view over the table and the table itself agree
+statement ok
+CREATE VIEW v1 AS SELECT i, j FROM s.tbl;
+
+query II
+SELECT * FROM v1 ORDER BY i;
+----
+1	2
+6	7
+
+# a table of the current schema keeps using the function of the current schema, also when read from elsewhere
+statement ok
+CREATE TABLE tbl (i INTEGER, j INTEGER GENERATED ALWAYS AS (add_one(i)));
+
+statement ok
+INSERT INTO tbl VALUES (1);
+
+query II
+SELECT * FROM tbl;
+----
+1	101
+
+statement ok
+SET schema = 's';
+
+query II
+SELECT * FROM main.tbl;
+----
+1	101
+
+query II
+SELECT i, j FROM tbl ORDER BY i;
+----
+1	2
+6	7
+
+statement ok
+INSERT INTO main.tbl VALUES (2);
+
+query II
+SELECT * FROM main.tbl ORDER BY i;
+----
+1	101
+2	102
+
+statement ok
+SET schema = 'main';
+
+# a table created from another schema finds the names in its own schema as well
+statement ok
+CREATE MACRO s.add_two(x) AS x + 2;
+
+statement ok
+CREATE TABLE s.tbl2 (i INTEGER, j INTEGER GENERATED ALWAYS AS (add_two(i)), k AS (add_one(i)));
+
+statement ok
+INSERT INTO s.tbl2 VALUES (1);
+
+query III
+SELECT * FROM s.tbl2;
+----
+1	3	2
+
+# the same holds across attached databases
+statement ok
+ATTACH ':memory:' AS db1;
+
+statement ok
+CREATE MACRO db1.add_one(x) AS x + 1000;
+
+statement ok
+CREATE TABLE db1.tbl (i INTEGER, j INTEGER GENERATED ALWAYS AS (add_one(i)));
+
+statement ok
+INSERT INTO db1.tbl VALUES (1);
+
+query II
+SELECT * FROM db1.tbl;
+----
+1	1001
+
+query I
+SELECT t1.j + t2.j + t3.j FROM db1.tbl t1, s.tbl t2, tbl t3 WHERE t2.i = 1 AND t3.i = 1;
+----
+1104
