@@ -41,6 +41,8 @@ public:
 	void EraseDatabasePath(const string &path);
 	//! Called when a database is detached, but before it is fully finished being used
 	void DetachDatabase(DatabaseManager &manager, const string &path);
+	//! Called when a database is renamed - the name registered for its path follows the database
+	void RenameDatabase(const string &path, const Identifier &new_name);
 	//! Whether the (canonicalized) path is in use by an attached database
 	bool IsDatabasePath(const string &path) const;
 

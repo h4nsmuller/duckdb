@@ -61,6 +61,17 @@ InsertDatabasePathResult DatabaseFilePathManager::InsertDatabasePath(DatabaseMan
 	return InsertDatabasePathResult::SUCCESS;
 }
 
+void DatabaseFilePathManager::RenameDatabase(const string &path, const Identifier &new_name) {
+	if (path.empty() || path == IN_MEMORY_PATH) {
+		return;
+	}
+	lock_guard<mutex> path_lock(db_paths_lock);
+	auto entry = db_paths.find(path);
+	if (entry != db_paths.end()) {
+		entry->second.name = new_name.GetIdentifierName();
+	}
+}
+
 bool DatabaseFilePathManager::IsDatabasePath(const string &path) const {
 	lock_guard<mutex> path_lock(db_paths_lock);
 	return db_paths.find(path) != db_paths.end();

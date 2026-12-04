@@ -1,0 +1,50 @@
+# name: test/sql/attach/attach_if_not_exists_after_rename.test
+# description: ATTACH IF NOT EXISTS of a file whose database was renamed
+# group: [attach]
+
+statement ok
+ATTACH '{TEST_DIR}/attach_if_not_exists_after_rename.db' AS a;
+
+statement ok
+CREATE TABLE a.t AS SELECT 42 AS i;
+
+statement ok
+ALTER DATABASE a SET ALIAS TO b;
+
+# the file is attached under the new name
+statement error
+ATTACH '{TEST_DIR}/attach_if_not_exists_after_rename.db' AS c;
+----
+is already attached by database "b"
+
+statement ok
+ATTACH IF NOT EXISTS '{TEST_DIR}/attach_if_not_exists_after_rename.db' AS b;
+
+# the old name is free: the file cannot be attached twice, so this is refused instead of waiting for a database "a"
+statement ok
+SET max_execution_time=10000;
+
+statement error
+ATTACH IF NOT EXISTS '{TEST_DIR}/attach_if_not_exists_after_rename.db' AS a;
+----
+is already attached by database "b"
+
+statement ok
+RESET max_execution_time;
+
+query I
+SELECT i FROM b.t;
+----
+42
+
+# after a detach the file can be attached under the old name again
+statement ok
+DETACH b;
+
+statement ok
+ATTACH IF NOT EXISTS '{TEST_DIR}/attach_if_not_exists_after_rename.db' AS a;
+
+query I
+SELECT i FROM a.t;
+----
+42
