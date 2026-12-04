@@ -13,6 +13,7 @@
 #include "duckdb/planner/bound_result_modifier.hpp"
 
 namespace duckdb {
+class OffsetPruningState;
 
 //! PhyisicalLimit represents the LIMIT operator
 class PhysicalLimit : public PhysicalOperator {
@@ -27,6 +28,9 @@ public:
 
 	BoundLimitNode limit_val;
 	BoundLimitNode offset_val;
+	//! Set if the scan below can skip the row groups the offset was reduced for: if it does not skip them, the
+	//! rows of these row groups are added to the offset
+	shared_ptr<OffsetPruningState> offset_pruning;
 
 public:
 	bool SinkOrderDependent() const override {
@@ -68,7 +72,7 @@ public:
 
 public:
 	static void SetInitialLimits(const BoundLimitNode &limit_val, const BoundLimitNode &offset_val, optional_idx &limit,
-	                             optional_idx &offset);
+	                             optional_idx &offset, optional_ptr<OffsetPruningState> offset_pruning = nullptr);
 	//! Evaluates the LIMIT and OFFSET expressions that are not resolved yet
 	static void ResolveLimits(ExecutionContext &context, DataChunk &input, optional_idx &limit, optional_idx &offset,
 	                          const BoundLimitNode &limit_val, const BoundLimitNode &offset_val);

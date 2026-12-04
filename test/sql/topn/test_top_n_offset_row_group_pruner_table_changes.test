@@ -1,0 +1,230 @@
+# name: test/sql/topn/test_top_n_offset_row_group_pruner_table_changes.test
+# description: Offset pruning of row groups when the table changes between planning and scanning
+# group: [topn]
+
+load {TEST_DIR}/top_n_offset_row_group_pruner_table_changes.duckdb
+
+statement ok
+ATTACH '{TEST_DIR}/top_n_offset_row_group_pruner_table_changes_data.duckdb' AS db (ROW_GROUP_SIZE 2048)
+
+statement ok
+USE db
+
+# The body of a statement trigger is planned together with the statement that fires it, and scans the table after
+# that statement has changed it. Row group 1 holds 0..2047 when the offset is planned, and 2038 rows when it is
+# scanned: skipping it no longer skips 2048 rows.
+statement ok
+CREATE TABLE asc_delete AS SELECT range AS c FROM range(4096)
+
+statement ok
+CREATE TABLE asc_delete_page(c BIGINT)
+
+statement ok
+CREATE TRIGGER asc_delete_trigger AFTER DELETE ON asc_delete FOR EACH STATEMENT
+INSERT INTO asc_delete_page SELECT c FROM asc_delete ORDER BY c LIMIT 3 OFFSET 2048
+
+statement ok
+DELETE FROM asc_delete WHERE c < 10
+
+query I
+SELECT c FROM asc_delete_page ORDER BY c
+----
+2058
+2059
+2060
+
+# the same statement on its own
+query I
+SELECT c FROM asc_delete ORDER BY c LIMIT 3 OFFSET 2048
+----
+2058
+2059
+2060
+
+# Mirror image for descending order
+statement ok
+CREATE TABLE desc_delete AS SELECT range AS c FROM range(4096)
+
+statement ok
+CREATE TABLE desc_delete_page(c BIGINT)
+
+statement ok
+CREATE TRIGGER desc_delete_trigger AFTER DELETE ON desc_delete FOR EACH STATEMENT
+INSERT INTO desc_delete_page SELECT c FROM desc_delete ORDER BY c DESC LIMIT 3 OFFSET 2048
+
+statement ok
+DELETE FROM desc_delete WHERE c >= 4090
+
+query I
+SELECT c FROM desc_delete_page ORDER BY c DESC
+----
+2041
+2040
+2039
+
+# An update moves the smallest value into row group 2: the row groups overlap when they are scanned, and the order
+# of their statistics is reversed
+statement ok
+CREATE TABLE asc_update AS SELECT range AS c FROM range(4096)
+
+statement ok
+CREATE TABLE asc_update_page(c BIGINT)
+
+statement ok
+CREATE TRIGGER asc_update_trigger AFTER UPDATE ON asc_update FOR EACH STATEMENT
+INSERT INTO asc_update_page SELECT c FROM asc_update ORDER BY c LIMIT 3 OFFSET 2048
+
+statement ok
+UPDATE asc_update SET c = -1 WHERE c = 4095
+
+query I
+SELECT c FROM asc_update_page ORDER BY c
+----
+2047
+2048
+2049
+
+# A leading NULL-only row group that is consumed by the offset loses rows
+statement ok
+CREATE TABLE nulls_first_delete(id BIGINT, c BIGINT)
+
+statement ok
+INSERT INTO nulls_first_delete SELECT range, NULL FROM range(2048)
+
+statement ok
+INSERT INTO nulls_first_delete SELECT range + 2048, range FROM range(2048)
+
+statement ok
+CREATE TABLE nulls_first_delete_page(c BIGINT)
+
+statement ok
+CREATE TRIGGER nulls_first_delete_trigger AFTER DELETE ON nulls_first_delete FOR EACH STATEMENT
+INSERT INTO nulls_first_delete_page SELECT c FROM nulls_first_delete ORDER BY c NULLS FIRST LIMIT 3 OFFSET 2048
+
+statement ok
+DELETE FROM nulls_first_delete WHERE id < 10
+
+query I
+SELECT c FROM nulls_first_delete_page ORDER BY c
+----
+10
+11
+12
+
+# A limit that is too large for a Top N: the offset is applied by a limit on top of a full sort
+statement ok
+CREATE TABLE large_limit AS SELECT range AS c FROM range(16384)
+
+statement ok
+CREATE TABLE large_limit_page(c BIGINT)
+
+statement ok
+CREATE TRIGGER large_limit_trigger AFTER DELETE ON large_limit FOR EACH STATEMENT
+INSERT INTO large_limit_page SELECT c FROM large_limit ORDER BY c LIMIT 8000 OFFSET 2048
+
+statement ok
+DELETE FROM large_limit WHERE c < 10
+
+query III
+SELECT count(*), min(c), max(c) FROM large_limit_page
+----
+8000	2058	10057
+
+# An offset without a limit
+statement ok
+CREATE TABLE no_limit AS SELECT range AS c FROM range(4096)
+
+statement ok
+CREATE TABLE no_limit_page(c BIGINT)
+
+statement ok
+CREATE TRIGGER no_limit_trigger AFTER DELETE ON no_limit FOR EACH STATEMENT
+INSERT INTO no_limit_page SELECT c FROM no_limit ORDER BY c OFFSET 2048
+
+statement ok
+DELETE FROM no_limit WHERE c < 10
+
+query III
+SELECT count(*), min(c), max(c) FROM no_limit_page
+----
+2038	2058	4095
+
+# The trigger fires again on the changed table: the statement is planned again, with nothing to prune
+statement ok
+DELETE FROM asc_delete WHERE c = 4095
+
+query I
+SELECT c FROM asc_delete_page ORDER BY c
+----
+2058
+2058
+2059
+2059
+2060
+2060
+
+# The pruned row groups are still skipped when the table does not change
+statement ok
+CREATE TABLE unchanged AS SELECT range AS c FROM range(8192)
+
+query I
+SELECT c FROM unchanged ORDER BY c LIMIT 3 OFFSET 5000
+----
+5000
+5001
+5002
+
+query I
+SELECT c FROM unchanged ORDER BY c DESC LIMIT 3 OFFSET 5000
+----
+3191
+3190
+3189
+
+query II
+EXPLAIN ANALYZE SELECT c FROM unchanged ORDER BY c LIMIT 3 OFFSET 5000
+----
+analyzed_plan	<REGEX>:.*Row Groups Scanned: 1 / 4.*
+
+query III
+SELECT count(*), min(c), max(c) FROM (SELECT c FROM unchanged ORDER BY c LIMIT 6000 OFFSET 2100)
+----
+6000	2100	8099
+
+query II
+EXPLAIN ANALYZE SELECT c FROM unchanged ORDER BY c LIMIT 6000 OFFSET 2100
+----
+analyzed_plan	<REGEX>:.*Row Groups Scanned: 3 / 4.*
+
+# Rows that the transaction has not committed yet
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO unchanged VALUES (-1)
+
+query I
+SELECT c FROM unchanged ORDER BY c LIMIT 3 OFFSET 5000
+----
+4999
+5000
+5001
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM unchanged WHERE c < 10
+
+query I
+SELECT c FROM unchanged ORDER BY c LIMIT 3 OFFSET 5000
+----
+5010
+5011
+5012
+
+statement ok
+ROLLBACK

@@ -16,7 +16,7 @@ PhysicalStreamingLimit::PhysicalStreamingLimit(PhysicalPlan &physical_plan, vect
 class StreamingLimitOperatorState : public OperatorState {
 public:
 	explicit StreamingLimitOperatorState(const PhysicalStreamingLimit &op) {
-		PhysicalLimit::SetInitialLimits(op.limit_val, op.offset_val, limit, offset);
+		PhysicalLimit::SetInitialLimits(op.limit_val, op.offset_val, limit, offset, op.offset_pruning.get());
 	}
 
 	optional_idx limit;
@@ -59,7 +59,10 @@ OperatorResultType PhysicalStreamingLimit::Execute(ExecutionContext &context, Da
 		lock_guard<mutex> guard(gstate.lock);
 		PhysicalLimit::ResolveLimits(context, input, gstate.limit, gstate.offset, limit_val, offset_val);
 		limit = gstate.limit;
-		offset = gstate.offset;
+		if (!offset.IsValid()) {
+			// a constant offset is already set, and includes the rows of pruned row groups the scan did not skip
+			offset = gstate.offset;
+		}
 	}
 	idx_t current_offset = gstate.current_offset.fetch_add(input.size());
 	idx_t max_element;

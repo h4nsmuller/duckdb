@@ -8,6 +8,7 @@
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/function/create_sort_key.hpp"
 #include "duckdb/storage/data_table.hpp"
+#include "duckdb/storage/table/row_group_order_options.hpp"
 
 namespace duckdb {
 
@@ -27,15 +28,32 @@ PhysicalTopN::PhysicalTopN(PhysicalPlan &physical_plan, ClientContext &context, 
 PhysicalTopN::~PhysicalTopN() {
 }
 
+idx_t PhysicalTopN::GetOffset() const {
+	if (!offset_pruning) {
+		return offset;
+	}
+	// add the rows of the pruned row groups if the scan does not skip them
+	return offset + offset_pruning->UnprunedRowCount();
+}
+
 class TopNGlobalSinkState : public GlobalSinkState {
 public:
-	TopNGlobalSinkState(ClientContext &context, const PhysicalTopN &op)
-	    : heap(context, op.types, op.orders, op.not_distinct_from, op.limit, op.offset),
-	      boundary_value(op.orders[0], op.dynamic_filter) {
+	TopNGlobalSinkState(ClientContext &context_p, const PhysicalTopN &op_p)
+	    : context(context_p), op(op_p), boundary_value(op.orders[0], op.dynamic_filter) {
 	}
 
+	//! The heap is created on first use: its offset is only known once the scan below has started
+	TopNHeap &GetHeap() {
+		if (!heap) {
+			heap = make_uniq<TopNHeap>(context, op.types, op.orders, op.not_distinct_from, op.limit, op.GetOffset());
+		}
+		return *heap;
+	}
+
+	ClientContext &context;
+	const PhysicalTopN &op;
 	mutex lock;
-	TopNHeap heap;
+	unique_ptr<TopNHeap> heap;
 	TopNBoundaryValue boundary_value;
 };
 
@@ -51,7 +69,7 @@ public:
 };
 
 unique_ptr<LocalSinkState> PhysicalTopN::GetLocalSinkState(ExecutionContext &context) const {
-	return make_uniq<TopNLocalSinkState>(context, types, orders, not_distinct_from, limit, offset);
+	return make_uniq<TopNLocalSinkState>(context, types, orders, not_distinct_from, limit, GetOffset());
 }
 
 unique_ptr<GlobalSinkState> PhysicalTopN::GetGlobalSinkState(ClientContext &context) const {
@@ -83,7 +101,7 @@ SinkCombineResultType PhysicalTopN::Combine(ExecutionContext &context, OperatorS
 	// scan the local top N and append it to the global heap
 	lstate.heap.Finalize();
 	lock_guard<mutex> guard(gstate.lock);
-	gstate.heap.Combine(lstate.heap);
+	gstate.GetHeap().Combine(lstate.heap);
 
 	return SinkCombineResultType::FINISHED;
 }
@@ -95,7 +113,7 @@ SinkFinalizeType PhysicalTopN::Finalize(Pipeline &pipeline, Event &event, Client
                                         OperatorSinkFinalizeInput &input) const {
 	auto &gstate = input.global_state.Cast<TopNGlobalSinkState>();
 	// global finalize: compute the final top N
-	gstate.heap.Finalize();
+	gstate.GetHeap().Finalize();
 	return SinkFinalizeType::READY;
 }
 
@@ -112,12 +130,13 @@ public:
 class TopNGlobalSourceState : public GlobalSourceState {
 public:
 	explicit TopNGlobalSourceState(TopNGlobalSinkState &sink_p) : sink(sink_p), batch_index(0) {
-		sink.heap.InitializeScan(state, true);
-		total_rows = state.scan_order.size() - MinValue<idx_t>(sink.heap.offset, state.scan_order.size());
+		auto &heap = sink.GetHeap();
+		heap.InitializeScan(state, true);
+		total_rows = state.scan_order.size() - MinValue<idx_t>(heap.offset, state.scan_order.size());
 	}
 
 	idx_t MaxThreads() override {
-		return MaxValue<idx_t>(sink.heap.heap.size() / TUPLES_PER_BATCH, 1);
+		return MaxValue<idx_t>(sink.GetHeap().heap.size() / TUPLES_PER_BATCH, 1);
 	}
 
 public:
@@ -166,7 +185,7 @@ SourceResultType PhysicalTopN::GetDataInternal(ExecutionContext &context, DataCh
 		lstate.batch_index = gstate.batch_index++;
 	}
 
-	sink.heap.Scan(gstate.state, chunk, lstate.pos);
+	sink.GetHeap().Scan(gstate.state, chunk, lstate.pos);
 	gstate.rows_scanned.fetch_add(chunk.size(), std::memory_order_relaxed);
 
 	return chunk.size() == 0 ? SourceResultType::FINISHED : SourceResultType::HAVE_MORE_OUTPUT;

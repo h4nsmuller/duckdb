@@ -655,6 +655,9 @@ void RowGroupOrderOptions::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty<optional_idx>(105, "row_limit", row_limit);
 	serializer.WritePropertyWithDefault<idx_t>(106, "row_group_offset", row_group_offset);
 	serializer.WritePropertyWithDefault<idx_t>(107, "leading_null_group_offset", leading_null_group_offset);
+	serializer.WritePropertyWithDefault<idx_t>(108, "row_offset", row_offset);
+	serializer.WritePropertyWithDefault<idx_t>(109, "pruned_row_count", pruned_row_count);
+	serializer.WritePropertyWithDefault<bool>(110, "has_secondary_order", has_secondary_order);
 }
 
 unique_ptr<RowGroupOrderOptions> RowGroupOrderOptions::Deserialize(Deserializer &deserializer) {
@@ -666,7 +669,10 @@ unique_ptr<RowGroupOrderOptions> RowGroupOrderOptions::Deserialize(Deserializer 
 	auto row_limit = deserializer.ReadProperty<optional_idx>(105, "row_limit");
 	auto row_group_offset = deserializer.ReadPropertyWithDefault<idx_t>(106, "row_group_offset");
 	auto leading_null_group_offset = deserializer.ReadPropertyWithDefault<idx_t>(107, "leading_null_group_offset");
-	auto result = duckdb::unique_ptr<RowGroupOrderOptions>(new RowGroupOrderOptions(column_idx, order_by, order_type, null_order, column_type, row_limit, row_group_offset, leading_null_group_offset));
+	auto row_offset = deserializer.ReadPropertyWithDefault<idx_t>(108, "row_offset");
+	auto pruned_row_count = deserializer.ReadPropertyWithDefault<idx_t>(109, "pruned_row_count");
+	auto has_secondary_order = deserializer.ReadPropertyWithDefault<bool>(110, "has_secondary_order");
+	auto result = duckdb::unique_ptr<RowGroupOrderOptions>(new RowGroupOrderOptions(column_idx, order_by, order_type, null_order, column_type, row_limit, row_group_offset, leading_null_group_offset, row_offset, pruned_row_count, has_secondary_order));
 	return result;
 }
 

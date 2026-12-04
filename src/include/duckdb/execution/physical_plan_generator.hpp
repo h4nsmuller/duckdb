@@ -20,6 +20,7 @@
 #include "duckdb/common/unordered_set.hpp"
 
 namespace duckdb {
+class OffsetPruningState;
 class ClientContext;
 class ColumnDataCollection;
 class PipelineBroadcastExchange;
@@ -203,6 +204,9 @@ protected:
 	                                                 bool expand_right);
 	PhysicalOperator &RestorePrunedJoinProjection(LogicalJoin &op, PhysicalOperator &join, PrunedJoinProjection info);
 	PhysicalOperator &PlanDelimJoin(LogicalComparisonJoin &op);
+	//! Connects a LIMIT or TopN whose offset was reduced by the row group pruner to the scan that skips the pruned
+	//! row groups. Returns nullptr if there is no such scan: the complete offset has to be applied then.
+	shared_ptr<OffsetPruningState> LinkOffsetPruning(LogicalOperator &op);
 	PhysicalOperator &ExtractAggregateExpressions(PhysicalOperator &child, vector<unique_ptr<Expression>> &expressions,
 	                                              vector<unique_ptr<Expression>> &groups,
 	                                              optional_ptr<vector<GroupingSet>> grouping_sets,
