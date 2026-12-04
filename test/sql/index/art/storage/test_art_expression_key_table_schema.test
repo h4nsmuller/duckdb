@@ -88,3 +88,40 @@ query I
 SELECT i FROM s1.u ORDER BY ALL;
 ----
 1
+
+# the index is created by a connection that has another schema with a macro of the same name on its search path
+statement ok
+CREATE TABLE v(i INTEGER);
+
+statement ok
+SET schema = 's2';
+
+statement ok
+CREATE UNIQUE INDEX iv ON main.v(f(i));
+
+statement ok
+INSERT INTO main.v VALUES (1);
+
+statement ok
+RESET schema;
+
+statement error
+INSERT INTO v VALUES (1);
+----
+Duplicate key
+
+restart
+
+statement error
+INSERT INTO v VALUES (1);
+----
+Duplicate key
+
+statement ok
+INSERT INTO v VALUES (101);
+
+query I
+SELECT i FROM v ORDER BY ALL;
+----
+1
+101
