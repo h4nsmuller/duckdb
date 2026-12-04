@@ -14,6 +14,8 @@ struct RowGroupSegmentNodeEntry {
 struct RowGroupOffsetEntry {
 	idx_t count;
 	unique_ptr<BaseStatistics> stats;
+	//! The position of the row group in the partition statistics
+	idx_t partition_idx;
 };
 
 bool IsNullOnly(const BaseStatistics &stats) {
@@ -136,15 +138,6 @@ bool AddRowGroups(multimap<Value, RowGroupSegmentNodeEntry> &row_group_map, It i
 }
 
 template <typename It, typename End>
-It SkipOffsetPrunedRowGroups(It it, const End &end, idx_t row_group_offset) {
-	while (row_group_offset > 0 && it != end) {
-		++it;
-		row_group_offset--;
-	}
-	return it;
-}
-
-template <typename It, typename End>
 void InsertAllRowGroups(It it, const End &end, vector<reference<SegmentNode<RowGroup>>> &ordered_row_groups) {
 	for (; it != end; ++it) {
 		ordered_row_groups.push_back(it->second.row_group);
@@ -152,12 +145,12 @@ void InsertAllRowGroups(It it, const End &end, vector<reference<SegmentNode<RowG
 }
 
 bool SetRowGroupVector(multimap<Value, RowGroupSegmentNodeEntry> &row_group_map, const optional_idx row_limit,
-                       const idx_t row_group_offset, const OrderType order_type, const OrderByColumnType column_type,
+                       const OrderType order_type, const OrderByColumnType column_type,
                        vector<reference<SegmentNode<RowGroup>>> &ordered_row_groups, TransactionData transaction) {
 	const auto stat_type = order_type == OrderType::ASCENDING ? OrderByStatistics::MIN : OrderByStatistics::MAX;
 	if (order_type == OrderType::ASCENDING) {
 		auto end = row_group_map.end();
-		auto it = SkipOffsetPrunedRowGroups(row_group_map.begin(), end, row_group_offset);
+		auto it = row_group_map.begin();
 		if (it == end) {
 			return false;
 		}
@@ -170,7 +163,7 @@ bool SetRowGroupVector(multimap<Value, RowGroupSegmentNodeEntry> &row_group_map,
 		}
 	} else {
 		auto end = row_group_map.rend();
-		auto it = SkipOffsetPrunedRowGroups(row_group_map.rbegin(), end, row_group_offset);
+		auto it = row_group_map.rbegin();
 		if (it == end) {
 			return false;
 		}
@@ -193,7 +186,8 @@ void AppendRowGroups(const vector<reference<SegmentNode<RowGroup>>> &source, idx
 
 template <typename It, typename End>
 OffsetPruningResult FindOffsetPrunableChunks(It it, const End &end, const OrderByStatistics order_by,
-                                             const OrderByColumnType column_type, const idx_t row_offset) {
+                                             const OrderByColumnType column_type, const idx_t row_offset,
+                                             vector<idx_t> &pruned_partitions) {
 	if (it == end) {
 		return {row_offset, 0, 0};
 	}
@@ -227,6 +221,7 @@ OffsetPruningResult FindOffsetPrunableChunks(It it, const End &end, const OrderB
 			// This row group has exactly row_group.count valid values. We can exclude those.
 			pruned_row_group_count++;
 			new_row_offset -= last_unresolved_entry->second.count;
+			pruned_partitions.push_back(last_unresolved_entry->second.partition_idx);
 
 			++last_unresolved_entry;
 			if (last_unresolved_entry == end) {
@@ -265,8 +260,47 @@ bool OffsetContainsAllNulls(vector<PartitionStatistics> &stats, const StorageInd
 
 } // namespace
 
-RowGroupReorderer::RowGroupReorderer(const RowGroupOrderOptions &options_p, TransactionData transaction_p)
-    : options(options_p), transaction(transaction_p), offset(0), initialized(false) {
+RowGroupReorderer::RowGroupReorderer(const RowGroupOrderOptions &options_p, TransactionData transaction_p,
+                                     OffsetPruningRole offset_pruning_role_p)
+    : options(options_p), transaction(transaction_p), offset_pruning_role(offset_pruning_role_p), offset(0),
+      initialized(false) {
+}
+
+bool RowGroupReorderer::SkipOffsetPrunedRowGroups(const vector<reference<SegmentNode<RowGroup>>> &row_groups,
+                                                  vector<bool> &skip_row_group) const {
+	if (options.pruned_row_count == 0 || !options.offset_pruning_state) {
+		// nothing was pruned with the offset, or no operator knows that the row groups can be skipped
+		return false;
+	}
+	auto &state = *options.offset_pruning_state;
+	switch (offset_pruning_role) {
+	case OffsetPruningRole::FOLLOW:
+		return state.IsSkipped();
+	case OffsetPruningRole::DECLINE:
+		return state.Resolve(false);
+	case OffsetPruningRole::DECIDE:
+		break;
+	}
+	// The optimizer pruned with the row groups and the statistics it saw. Prune again with the row groups that are
+	// scanned and the snapshot they are scanned with: the plan only holds if that consumes as much of the offset.
+	vector<PartitionStatistics> partition_stats;
+	partition_stats.reserve(row_groups.size());
+	for (auto &row_group : row_groups) {
+		partition_stats.push_back(RowGroup::GetPartitionStats(row_group.get(), transaction));
+	}
+	vector<idx_t> pruned_partitions;
+	auto result = GetOffsetAfterPruning(options.order_by, options.column_type, options.order_type, options.null_order,
+	                                    options.column_idx, options.row_offset, partition_stats,
+	                                    options.has_secondary_order, &pruned_partitions);
+	const bool can_skip = options.row_offset >= options.pruned_row_count &&
+	                      result.offset_remainder == options.row_offset - options.pruned_row_count;
+	if (!state.Resolve(can_skip)) {
+		return false;
+	}
+	for (auto &partition_idx : pruned_partitions) {
+		skip_row_group[partition_idx] = true;
+	}
+	return true;
 }
 
 idx_t RowGroupReorderer::ScanRowCount() const {
@@ -329,7 +363,22 @@ OffsetPruningResult
 RowGroupReorderer::GetOffsetAfterPruning(const OrderByStatistics order_by, const OrderByColumnType column_type,
                                          const OrderType order_type, const OrderByNullType null_order,
                                          const StorageIndex &storage_index, const idx_t row_offset,
-                                         vector<PartitionStatistics> &stats, const bool has_secondary_order) {
+                                         vector<PartitionStatistics> &stats, const bool has_secondary_order,
+                                         optional_ptr<vector<idx_t>> pruned_partitions_p) {
+	vector<idx_t> pruned_partitions;
+	auto result = GetOffsetAfterPruningInternal(order_by, column_type, order_type, null_order, storage_index,
+	                                            row_offset, stats, has_secondary_order, pruned_partitions);
+	D_ASSERT(pruned_partitions.size() == result.pruned_row_group_count + result.leading_null_group_offset);
+	if (pruned_partitions_p) {
+		*pruned_partitions_p = std::move(pruned_partitions);
+	}
+	return result;
+}
+
+OffsetPruningResult RowGroupReorderer::GetOffsetAfterPruningInternal(
+    const OrderByStatistics order_by, const OrderByColumnType column_type, const OrderType order_type,
+    const OrderByNullType null_order, const StorageIndex &storage_index, const idx_t row_offset,
+    vector<PartitionStatistics> &stats, const bool has_secondary_order, vector<idx_t> &pruned_partitions) {
 	if (has_secondary_order && null_order == OrderByNullType::NULLS_FIRST &&
 	    !OffsetContainsAllNulls(stats, storage_index, row_offset)) {
 		// A secondary order sorts the NULLs of all row groups, so we cannot skip only a part of them
@@ -340,12 +389,15 @@ RowGroupReorderer::GetOffsetAfterPruning(const OrderByStatistics order_by, const
 	idx_t leading_null_group_offset = 0;
 	bool encountered_maybe_null_group = false;
 
-	for (auto &partition_stats : stats) {
+	for (idx_t partition_idx = 0; partition_idx < stats.size(); partition_idx++) {
+		auto &partition_stats = stats[partition_idx];
 		if (partition_stats.count_type == CountType::COUNT_APPROXIMATE || !partition_stats.partition_row_group) {
+			pruned_partitions.clear();
 			return {row_offset, 0, 0};
 		}
 
 		if (!partition_stats.partition_row_group->MinMaxIsExact(storage_index)) {
+			pruned_partitions.clear();
 			return {row_offset, 0, 0};
 		}
 		auto column_stats = partition_stats.partition_row_group->GetColumnStatistics(storage_index);
@@ -358,6 +410,7 @@ RowGroupReorderer::GetOffsetAfterPruning(const OrderByStatistics order_by, const
 			}
 			new_row_offset -= partition_stats.count;
 			leading_null_group_offset++;
+			pruned_partitions.push_back(partition_idx);
 			continue;
 		}
 		Value comparison_value = RetrieveStat(*column_stats, order_by, column_type);
@@ -380,7 +433,7 @@ RowGroupReorderer::GetOffsetAfterPruning(const OrderByStatistics order_by, const
 			encountered_maybe_null_group = true;
 			continue;
 		}
-		auto entry = RowGroupOffsetEntry {partition_stats.count, std::move(column_stats)};
+		auto entry = RowGroupOffsetEntry {partition_stats.count, std::move(column_stats), partition_idx};
 		ordered_row_groups.emplace(comparison_value, std::move(entry));
 	}
 	if (null_order == OrderByNullType::NULLS_FIRST && encountered_maybe_null_group) {
@@ -390,13 +443,13 @@ RowGroupReorderer::GetOffsetAfterPruning(const OrderByStatistics order_by, const
 	switch (order_type) {
 	case OrderType::ASCENDING: {
 		auto result = FindOffsetPrunableChunks(ordered_row_groups.begin(), ordered_row_groups.end(), order_by,
-		                                       column_type, new_row_offset);
+		                                       column_type, new_row_offset, pruned_partitions);
 		result.leading_null_group_offset = leading_null_group_offset;
 		return result;
 	}
 	case OrderType::DESCENDING: {
 		auto result = FindOffsetPrunableChunks(ordered_row_groups.rbegin(), ordered_row_groups.rend(), order_by,
-		                                       column_type, new_row_offset);
+		                                       column_type, new_row_offset, pruned_partitions);
 		result.leading_null_group_offset = leading_null_group_offset;
 		return result;
 	}
@@ -415,12 +468,29 @@ optional_ptr<SegmentNode<RowGroup>> RowGroupReorderer::GetRootSegment(RowGroupSe
 
 	initialized = true;
 
+	vector<reference<SegmentNode<RowGroup>>> all_row_groups;
+	for (auto &row_group : row_groups.SegmentNodes()) {
+		all_row_groups.push_back(row_group);
+	}
+	// the row groups to skip are identified here and not by their position in the order: the statistics that
+	// determine the order can change until the row groups are ordered below
+	vector<bool> skip_row_group(all_row_groups.size(), false);
+	auto row_limit = options.row_limit;
+	if (!SkipOffsetPrunedRowGroups(all_row_groups, skip_row_group) && row_limit.IsValid()) {
+		// the pruned row groups are scanned, so their rows precede the rows that the limit keeps
+		row_limit = row_limit.GetIndex() + options.pruned_row_count;
+	}
+
 	vector<reference<SegmentNode<RowGroup>>> null_only_groups;
 	vector<reference<SegmentNode<RowGroup>>> ambiguous_groups;
 	multimap<Value, RowGroupSegmentNodeEntry> row_group_map;
 	// the proof that statistics bounds are attained by visible rows is only needed for limit pruning
-	const bool needs_qualifying_proof = options.row_limit.IsValid();
-	for (auto &row_group : row_groups.SegmentNodes()) {
+	const bool needs_qualifying_proof = row_limit.IsValid();
+	for (idx_t row_group_idx = 0; row_group_idx < all_row_groups.size(); row_group_idx++) {
+		if (skip_row_group[row_group_idx]) {
+			continue;
+		}
+		auto &row_group = all_row_groups[row_group_idx].get();
 		auto stats = row_group.GetNode().GetStatistics(options.column_idx);
 		if (!stats) {
 			ambiguous_groups.push_back(row_group);
@@ -445,14 +515,13 @@ optional_ptr<SegmentNode<RowGroup>> RowGroupReorderer::GetRootSegment(RowGroupSe
 	}
 
 	if (options.null_order == OrderByNullType::NULLS_FIRST) {
-		AppendRowGroups(null_only_groups, options.leading_null_group_offset, ordered_row_groups);
+		AppendRowGroups(null_only_groups, 0, ordered_row_groups);
 		AppendRowGroups(ambiguous_groups, 0, ordered_row_groups);
-		SetRowGroupVector(row_group_map, options.row_limit, options.row_group_offset, options.order_type,
-		                  options.column_type, ordered_row_groups, transaction);
+		SetRowGroupVector(row_group_map, row_limit, options.order_type, options.column_type, ordered_row_groups,
+		                  transaction);
 	} else {
-		auto pruned_by_limit =
-		    SetRowGroupVector(row_group_map, options.row_limit, options.row_group_offset, options.order_type,
-		                      options.column_type, ordered_row_groups, transaction);
+		auto pruned_by_limit = SetRowGroupVector(row_group_map, row_limit, options.order_type, options.column_type,
+		                                         ordered_row_groups, transaction);
 		AppendRowGroups(ambiguous_groups, 0, ordered_row_groups);
 		// Once an ascending NULLS LAST limit is already satisfied by earlier non-null row groups, null-only
 		// groups cannot contribute to the ordered prefix anymore.

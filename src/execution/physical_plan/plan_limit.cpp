@@ -9,7 +9,9 @@
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
+#include "duckdb/storage/table/row_group_order_options.hpp"
 
 namespace duckdb {
 
@@ -169,8 +171,40 @@ static PhysicalOperator *TryCreateLimitedDistinct(PhysicalPlanGenerator &generat
 	return &new_projection;
 }
 
+shared_ptr<OffsetPruningState> PhysicalPlanGenerator::LinkOffsetPruning(LogicalOperator &op) {
+	// the row group pruner only prunes with an offset through a chain of operators with one child
+	reference<LogicalOperator> current_op = op;
+	while (current_op.get().children.size() == 1) {
+		current_op = *current_op.get().children[0];
+	}
+	if (current_op.get().type != LogicalOperatorType::LOGICAL_GET) {
+		return nullptr;
+	}
+	auto &get = current_op.get().Cast<LogicalGet>();
+	if (!get.row_group_order_options || get.row_group_order_options->pruned_row_count == 0) {
+		return nullptr;
+	}
+	if (get.row_group_order_options->offset_pruning_state) {
+		// already connected: every operator has to follow the same decision of the scan
+		return get.row_group_order_options->offset_pruning_state;
+	}
+	auto options = make_uniq<RowGroupOrderOptions>(*get.row_group_order_options);
+	auto state = make_shared_ptr<OffsetPruningState>(options->pruned_row_count);
+	options->offset_pruning_state = state;
+	get.SetScanOrder(std::move(options));
+	return state;
+}
+
 PhysicalOperator &PhysicalPlanGenerator::CreatePlan(LogicalLimit &op) {
 	D_ASSERT(op.children.size() == 1);
+	shared_ptr<OffsetPruningState> offset_pruning;
+	if (op.unpruned_offset.IsValid()) {
+		// the scan decides when it starts whether it skips the row groups the offset was reduced for
+		offset_pruning = LinkOffsetPruning(op);
+		if (!offset_pruning) {
+			op.offset_val = BoundLimitNode::ConstantValue(NumericCast<int64_t>(op.unpruned_offset.GetIndex()));
+		}
+	}
 	auto &plan = CreatePlanRecursive(*op.children[0]);
 	auto *limit_child = &plan;
 	auto total_limit = GetLimit(op.limit_val, op.offset_val);
@@ -201,6 +235,7 @@ PhysicalOperator &PhysicalPlanGenerator::CreatePlan(LogicalLimit &op) {
 			// use parallel streaming limit if insertion order is not important
 			auto &limit = Make<PhysicalStreamingLimit>(op.types, std::move(op.limit_val), std::move(op.offset_val),
 			                                           op.estimated_cardinality, true);
+			limit.Cast<PhysicalStreamingLimit>().offset_pruning = std::move(offset_pruning);
 			limit.children.push_back(*limit_child);
 			return limit;
 		}
@@ -210,6 +245,7 @@ PhysicalOperator &PhysicalPlanGenerator::CreatePlan(LogicalLimit &op) {
 			// source supports batch index: use parallel batch limit
 			auto &limit = Make<PhysicalLimit>(op.types, std::move(op.limit_val), std::move(op.offset_val),
 			                                  op.estimated_cardinality);
+			limit.Cast<PhysicalLimit>().offset_pruning = std::move(offset_pruning);
 			limit.children.push_back(*limit_child);
 			return limit;
 		}
@@ -217,6 +253,7 @@ PhysicalOperator &PhysicalPlanGenerator::CreatePlan(LogicalLimit &op) {
 		// source does not support batch index: use a non-parallel streaming limit
 		auto &limit = Make<PhysicalStreamingLimit>(op.types, std::move(op.limit_val), std::move(op.offset_val),
 		                                           op.estimated_cardinality, false);
+		limit.Cast<PhysicalStreamingLimit>().offset_pruning = std::move(offset_pruning);
 		limit.children.push_back(*limit_child);
 		return limit;
 	}

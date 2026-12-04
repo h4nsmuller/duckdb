@@ -13,6 +13,7 @@
 
 namespace duckdb {
 struct DynamicFilterData;
+class OffsetPruningState;
 
 //! Represents a physical ordering of the data. Note that this will not change
 //! the data but only add a selection vector.
@@ -31,8 +32,15 @@ public:
 	vector<unique_ptr<Expression>> not_distinct_from;
 	idx_t limit;
 	idx_t offset;
+	//! Set if the scan below can skip the row groups the offset was reduced for: if it does not skip them, the
+	//! rows of these row groups are added to the offset
+	shared_ptr<OffsetPruningState> offset_pruning;
 	//! Dynamic table filter (if any)
 	shared_ptr<DynamicFilterData> dynamic_filter;
+
+public:
+	//! The offset to apply: known once the scan below has started
+	idx_t GetOffset() const;
 
 public:
 	// Source interface

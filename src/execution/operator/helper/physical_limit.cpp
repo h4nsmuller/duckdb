@@ -1,4 +1,5 @@
 #include "duckdb/execution/operator/helper/physical_limit.hpp"
+#include "duckdb/storage/table/row_group_order_options.hpp"
 
 #include "duckdb/common/algorithm.hpp"
 #include "duckdb/common/atomic.hpp"
@@ -40,7 +41,7 @@ class LimitLocalState : public LocalSinkState {
 public:
 	explicit LimitLocalState(ClientContext &context, const PhysicalLimit &op)
 	    : current_offset(0), data(context, op.types, ColumnDataAllocatorType::BUFFER_MANAGER_ALLOCATOR) {
-		PhysicalLimit::SetInitialLimits(op.limit_val, op.offset_val, limit, offset);
+		PhysicalLimit::SetInitialLimits(op.limit_val, op.offset_val, limit, offset, op.offset_pruning.get());
 	}
 
 	idx_t current_offset;
@@ -58,7 +59,8 @@ unique_ptr<LocalSinkState> PhysicalLimit::GetLocalSinkState(ExecutionContext &co
 }
 
 void PhysicalLimit::SetInitialLimits(const BoundLimitNode &limit_val, const BoundLimitNode &offset_val,
-                                     optional_idx &limit, optional_idx &offset) {
+                                     optional_idx &limit, optional_idx &offset,
+                                     optional_ptr<OffsetPruningState> offset_pruning) {
 	switch (limit_val.Type()) {
 	case LimitNodeType::CONSTANT_VALUE:
 		limit = limit_val.GetConstantValue();
@@ -72,6 +74,10 @@ void PhysicalLimit::SetInitialLimits(const BoundLimitNode &limit_val, const Boun
 	switch (offset_val.Type()) {
 	case LimitNodeType::CONSTANT_VALUE:
 		offset = offset_val.GetConstantValue();
+		if (offset_pruning) {
+			// the scan has started by now: add the rows of the pruned row groups if it does not skip them
+			offset = offset.GetIndex() + offset_pruning->UnprunedRowCount();
+		}
 		break;
 	case LimitNodeType::UNSET:
 		offset = 0;

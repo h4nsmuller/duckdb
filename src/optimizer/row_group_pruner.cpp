@@ -207,9 +207,13 @@ RowGroupPruner::CreateRowGroupReordererOptions(const optional_idx row_limit, con
 					combined_limit = row_limit.GetIndex() + offset_puning_result.offset_remainder;
 				}
 
+				// The scan decides when it starts whether it can skip these row groups: it gets what is needed
+				// to prune again with the row groups it scans
+				const auto pruned_row_count = row_offset.GetIndex() - offset_puning_result.offset_remainder;
 				return make_uniq<RowGroupOrderOptions>(storage_index, order_by, order_type, null_order, column_type,
 				                                       combined_limit, offset_puning_result.pruned_row_group_count,
-				                                       offset_puning_result.leading_null_group_offset);
+				                                       offset_puning_result.leading_null_group_offset,
+				                                       row_offset.GetIndex(), pruned_row_count, has_secondary_order);
 			}
 		}
 	}

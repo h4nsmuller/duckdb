@@ -470,3 +470,72 @@ TEST_CASE("Auto-rollback of a failed statement that expands into several via the
 	auto result = con.Query("SELECT 42");
 	REQUIRE(CHECK_COLUMN(result, 0, {42}));
 }
+
+TEST_CASE("Submitted ORDER BY .. OFFSET query whose table is written to before it is scanned", "[api]") {
+	// The query is planned when it is submitted and scans the table when its first task runs. A commit of another
+	// connection in between is not visible to the query, but it does change the row groups and their statistics:
+	// the row groups that were pruned with the OFFSET at planning time are no longer the ones to skip.
+	auto path = TestCreatePath("submitted_offset_row_group_pruning.db");
+	TestDeleteFile(path);
+	{
+		DuckDB db(nullptr);
+		Connection con(db);
+		Connection writer(db);
+		// without worker threads the submitted query only makes progress in ExecuteTask and Complete
+		REQUIRE_NO_FAIL(con.Query("SET threads = 1"));
+		REQUIRE_NO_FAIL(con.Query("ATTACH '" + path + "' AS db (ROW_GROUP_SIZE 2048)"));
+
+		SECTION("Update that reverses the order of the row group statistics") {
+			REQUIRE_NO_FAIL(con.Query("CREATE TABLE db.tbl AS SELECT range AS c FROM range(4096)"));
+			auto handle = con.Submit("SELECT c FROM db.tbl ORDER BY c LIMIT 3 OFFSET 2048");
+			REQUIRE(!handle->HasError());
+			REQUIRE_NO_FAIL(writer.Query("UPDATE db.tbl SET c = -1 WHERE c = 4095"));
+			handle->Complete();
+			REQUIRE(CHECK_COLUMN(handle, 0, {2048, 2049, 2050}));
+
+			auto result = con.Query("SELECT c FROM db.tbl ORDER BY c LIMIT 3 OFFSET 2048");
+			REQUIRE(CHECK_COLUMN(result, 0, {2047, 2048, 2049}));
+		}
+		SECTION("Insert that adds a row group in front of the pruned ones") {
+			REQUIRE_NO_FAIL(con.Query("CREATE TABLE db.tbl AS SELECT range AS c FROM range(4096)"));
+			auto handle = con.Submit("SELECT c FROM db.tbl ORDER BY c LIMIT 3 OFFSET 2048");
+			REQUIRE(!handle->HasError());
+			REQUIRE_NO_FAIL(writer.Query("INSERT INTO db.tbl VALUES (-1)"));
+			handle->Complete();
+			REQUIRE(CHECK_COLUMN(handle, 0, {2048, 2049, 2050}));
+
+			auto result = con.Query("SELECT c FROM db.tbl ORDER BY c LIMIT 3 OFFSET 2048");
+			REQUIRE(CHECK_COLUMN(result, 0, {2047, 2048, 2049}));
+		}
+		SECTION("Delete in a pruned row group") {
+			REQUIRE_NO_FAIL(con.Query("CREATE TABLE db.tbl AS SELECT range AS c FROM range(4096)"));
+			auto handle = con.Submit("SELECT c FROM db.tbl ORDER BY c DESC LIMIT 3 OFFSET 2048");
+			REQUIRE(!handle->HasError());
+			REQUIRE_NO_FAIL(writer.Query("DELETE FROM db.tbl WHERE c >= 4090"));
+			handle->Complete();
+			REQUIRE(CHECK_COLUMN(handle, 0, {2047, 2046, 2045}));
+
+			auto result = con.Query("SELECT c FROM db.tbl ORDER BY c DESC LIMIT 3 OFFSET 2048");
+			REQUIRE(CHECK_COLUMN(result, 0, {2041, 2040, 2039}));
+		}
+		SECTION("Limit on top of a full sort") {
+			REQUIRE_NO_FAIL(con.Query("CREATE TABLE db.tbl AS SELECT range AS c FROM range(16384)"));
+			auto handle = con.Submit("SELECT min(c), max(c), count(*) FROM (SELECT c FROM db.tbl ORDER BY c LIMIT "
+			                         "8000 OFFSET 2048)");
+			REQUIRE(!handle->HasError());
+			REQUIRE_NO_FAIL(writer.Query("UPDATE db.tbl SET c = -1 WHERE c = 16383"));
+			handle->Complete();
+			REQUIRE(CHECK_COLUMN(handle, 0, {2048}));
+			REQUIRE(CHECK_COLUMN(handle, 1, {10047}));
+			REQUIRE(CHECK_COLUMN(handle, 2, {8000}));
+		}
+		SECTION("No write: the pruned row groups are skipped") {
+			REQUIRE_NO_FAIL(con.Query("CREATE TABLE db.tbl AS SELECT range AS c FROM range(8192)"));
+			auto handle = con.Submit("SELECT c FROM db.tbl ORDER BY c LIMIT 3 OFFSET 5000");
+			REQUIRE(!handle->HasError());
+			handle->Complete();
+			REQUIRE(CHECK_COLUMN(handle, 0, {5000, 5001, 5002}));
+		}
+	}
+	TestDeleteFile(path);
+}

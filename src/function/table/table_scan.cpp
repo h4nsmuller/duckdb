@@ -846,7 +846,13 @@ unique_ptr<GlobalTableFunctionState> DuckTableScanInitGlobal(ClientContext &cont
 	auto g_state = make_uniq<DuckTableScanState>(context, input.bind_data.get());
 	if (bind_data.order_options) {
 		auto transaction = TransactionData(DuckTransaction::Get(context, storage.GetAttached()));
-		g_state->state.scan_state.reorderer = make_uniq<RowGroupReorderer>(*bind_data.order_options, transaction);
+		// Whether the row groups pruned with an offset are skipped is decided with the row groups of the table.
+		// Transaction-local rows are not part of them and can sort anywhere, so nothing is skipped if there are any.
+		auto &local_storage = LocalStorage::Get(context, storage.GetAttached());
+		const auto offset_pruning_role =
+		    local_storage.Find(storage) ? OffsetPruningRole::DECLINE : OffsetPruningRole::DECIDE;
+		g_state->state.scan_state.reorderer =
+		    make_uniq<RowGroupReorderer>(*bind_data.order_options, transaction, offset_pruning_role);
 		g_state->state.local_state.reorderer = make_uniq<RowGroupReorderer>(*bind_data.order_options, transaction);
 	}
 	if (bind_data.partitions_to_scan) {

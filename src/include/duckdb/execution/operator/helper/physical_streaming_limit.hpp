@@ -13,6 +13,7 @@
 #include "duckdb/planner/bound_result_modifier.hpp"
 
 namespace duckdb {
+class OffsetPruningState;
 
 class PhysicalStreamingLimit : public PhysicalOperator {
 public:
@@ -24,6 +25,9 @@ public:
 
 	BoundLimitNode limit_val;
 	BoundLimitNode offset_val;
+	//! Set if the scan below can skip the row groups the offset was reduced for: if it does not skip them, the
+	//! rows of these row groups are added to the offset
+	shared_ptr<OffsetPruningState> offset_pruning;
 	bool parallel;
 
 public:
