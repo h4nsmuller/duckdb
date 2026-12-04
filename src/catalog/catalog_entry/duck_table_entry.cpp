@@ -613,6 +613,10 @@ unique_ptr<CatalogEntry> DuckTableEntry::AddColumn(ClientContext &context, AddCo
 	    binder->BindCreateTableInfo(std::move(create_info), schema, bound_defaults, info.bind_mode);
 	if (info.bind_mode == AlterBindMode::SKIP_BINDING) {
 		// When replaying WAL, only Bind DEFAULT for added Column
+		// The entries this bind looks up are not recorded as dependencies of the table: a name can resolve to another
+		// entry than it did when the ALTER was issued (e.g. the DEFAULT used a temporary sequence of that session),
+		// and a dependency on that entry would make a later DROP of it in the WAL fail
+		binder->SetCatalogLookupCallback(nullptr);
 		auto &catalog_name = schema.ParentCatalog().GetName();
 		binder->BindDefaultValue(info.new_column, bound_defaults, catalog_name.GetIdentifierName(),
 		                         schema.GetSchemaPath());

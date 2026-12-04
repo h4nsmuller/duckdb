@@ -1,0 +1,46 @@
+# name: test/sql/storage/wal/wal_add_column_default_temp_sequence.test
+# description: Replay ADD COLUMN IF NOT EXISTS with a DEFAULT that used a temporary sequence, followed by a DROP of the sequence of the same name
+# group: [wal]
+
+load {TEST_DIR}/wal_add_column_default_temp_sequence.db
+
+statement ok
+PRAGMA disable_checkpoint_on_shutdown
+
+statement ok
+SET wal_autocheckpoint='1TB';
+
+statement ok
+CREATE SCHEMA s;
+
+statement ok
+CREATE SEQUENCE s.seq;
+
+statement ok
+CREATE TABLE s.t(a INTEGER, b INTEGER);
+
+statement ok
+INSERT INTO s.t VALUES (1, 1);
+
+# the DEFAULT of the added column uses the temporary sequence, so the table does not depend on s.seq
+statement ok
+CREATE TEMP SEQUENCE seq;
+
+statement ok
+ALTER TABLE s.t ADD COLUMN IF NOT EXISTS c INTEGER DEFAULT nextval('seq');
+
+statement ok
+DROP SEQUENCE s.seq;
+
+# the WAL holds the ALTER and the DROP: the database opens
+restart
+
+query II
+SELECT a, b FROM s.t;
+----
+1	1
+
+query I
+SELECT count(*) FROM duckdb_sequences();
+----
+0
