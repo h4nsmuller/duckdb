@@ -940,6 +940,8 @@ void DataTable::VerifyAppendConstraints(ConstraintState &constraint_state, Clien
 	if (table.HasGeneratedColumns()) {
 		// Verify the generated columns against the inserted values.
 		auto binder = Binder::CreateBinder(context);
+		// resolve the names in the expressions from the schema of the table, as is done when the columns are read
+		binder->SetSearchPath(table.ParentCatalog(), table.ParentSchema().GetSchemaPath());
 		physical_index_set_t bound_columns;
 		CheckBinder generated_check_binder(*binder, context, table.name, table.GetColumns(), bound_columns);
 		for (auto &col : table.GetColumns().Logical()) {
