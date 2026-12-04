@@ -1,0 +1,155 @@
+# name: test/sql/catalog/dependencies/comment_and_foreign_key_keep_dependencies.test
+# description: COMMENT ON COLUMN and a foreign key added to the referenced table keep the dependencies of the table
+# group: [dependencies]
+
+load {TEST_DIR}/comment_and_foreign_key_keep_dependencies.db
+
+# a table referenced by a foreign key keeps its dependency on the sequence of its DEFAULT
+statement ok
+CREATE SEQUENCE seq;
+
+statement ok
+CREATE TABLE parent(id INTEGER PRIMARY KEY DEFAULT nextval('seq'), v INTEGER);
+
+statement ok
+CREATE TABLE child(id INTEGER REFERENCES parent(id));
+
+statement error
+DROP SEQUENCE seq;
+----
+table "parent" depends on sequence "seq"
+
+restart
+
+statement error
+DROP SEQUENCE seq;
+----
+table "parent" depends on sequence "seq"
+
+statement ok
+INSERT INTO parent(v) VALUES (1);
+
+# the same when the foreign key is replayed from the WAL
+statement ok
+PRAGMA disable_checkpoint_on_shutdown
+
+statement ok
+SET wal_autocheckpoint='1TB';
+
+statement ok
+CREATE TABLE child2(id INTEGER REFERENCES parent(id));
+
+restart
+
+statement ok
+CHECKPOINT;
+
+restart
+
+statement error
+DROP SEQUENCE seq;
+----
+table "parent" depends on sequence "seq"
+
+# a replayed COMMENT ON COLUMN followed by a checkpoint keeps the dependency
+statement ok
+PRAGMA disable_checkpoint_on_shutdown
+
+statement ok
+SET wal_autocheckpoint='1TB';
+
+statement ok
+CREATE SEQUENCE seq2;
+
+statement ok
+CREATE TABLE t(a INTEGER DEFAULT nextval('seq2'), b INTEGER);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+COMMENT ON COLUMN t.b IS 'one';
+
+restart
+
+statement ok
+CHECKPOINT;
+
+restart
+
+statement error
+DROP SEQUENCE seq2;
+----
+table "t" depends on sequence "seq2"
+
+statement ok
+DROP SEQUENCE seq2 CASCADE;
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE table_name = 't';
+----
+0
+
+# a COMMENT ON COLUMN does not add dependencies either: the table below lost the dependency on the sequence of its
+# DEFAULT when its ALTER TABLE was replayed, and the checkpoint writes the table in front of the sequence
+statement ok
+PRAGMA disable_checkpoint_on_shutdown
+
+statement ok
+SET wal_autocheckpoint='1TB';
+
+statement ok
+CREATE SCHEMA s;
+
+statement ok
+CREATE SEQUENCE s.seq;
+
+statement ok
+CREATE TABLE t2(a INTEGER DEFAULT nextval('s.seq'), b INTEGER);
+
+statement ok
+ALTER TABLE t2 ADD COLUMN c INTEGER;
+
+restart
+
+statement ok
+COMMENT ON COLUMN t2.b IS 'x';
+
+statement ok
+CHECKPOINT;
+
+restart
+
+statement ok
+INSERT INTO t2(b) VALUES (1);
+
+query III
+SELECT * FROM t2;
+----
+1	1	NULL
+
+# DROP .. CASCADE of a sequence follows a chain of foreign keys that was loaded from a checkpoint
+statement ok
+CREATE TABLE fp(i INTEGER PRIMARY KEY);
+
+statement ok
+CREATE SEQUENCE fseq;
+
+statement ok
+CREATE TABLE fc(id INTEGER DEFAULT nextval('fseq'), i INTEGER PRIMARY KEY REFERENCES fp(i));
+
+statement ok
+CREATE TABLE fg(i INTEGER REFERENCES fc(i));
+
+statement ok
+CHECKPOINT;
+
+restart
+
+statement ok
+DROP SEQUENCE fseq CASCADE;
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE table_name IN ('fp', 'fc', 'fg') ORDER BY 1;
+----
+fp

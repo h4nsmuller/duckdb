@@ -1357,6 +1357,9 @@ unique_ptr<CatalogEntry> DuckTableEntry::SetColumnComment(ClientContext &context
 
 	auto binder = Binder::CreateBinder(context);
 	auto bound_create_info = binder->BindCreateTableInfo(std::move(create_info), schema, info.bind_mode);
+	// a comment does not change what the table depends on, and the dependency manager keeps the existing links for
+	// this alter - keep the dependency list of the entry in line with them
+	bound_create_info->Base().dependencies = dependencies;
 	return make_uniq<DuckTableEntry>(catalog, schema, *bound_create_info, storage, triggers);
 }
 
@@ -1366,6 +1369,9 @@ unique_ptr<CatalogEntry> DuckTableEntry::AddForeignKeyConstraint(AlterForeignKey
 	create_info->temporary = temporary;
 	create_info->comment = comment;
 	create_info->tags = tags;
+	// the referenced table depends on the same entries as before, and the dependency manager keeps the existing links
+	// for this alter - keep the dependency list of the entry in line with them
+	create_info->dependencies = dependencies;
 
 	create_info->columns = columns.Copy();
 	for (idx_t i = 0; i < constraints.size(); i++) {
