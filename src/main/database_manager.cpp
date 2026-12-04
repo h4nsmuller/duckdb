@@ -387,6 +387,9 @@ void DatabaseManager::RenameDatabase(ClientContext &context, const Identifier &o
 			default_database = new_name;
 		}
 	}
+	// the path of the database is registered under its name: an ATTACH IF NOT EXISTS of the same file looks for a
+	// database with the registered name, and waits for it to appear
+	path_manager->RenameDatabase(attached_db->StoredPath(), new_name);
 }
 
 shared_ptr<AttachedDatabase> DatabaseManager::DetachInternal(const Identifier &name,
