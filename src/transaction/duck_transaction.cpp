@@ -168,6 +168,10 @@ UndoBufferProperties DuckTransaction::GetUndoProperties() {
 	return properties;
 }
 
+vector<row_t> DuckTransaction::GetDeletedRows(const DataTableInfo &table_info) {
+	return undo_buffer.GetDeletedRows(table_info);
+}
+
 bool DuckTransaction::AutomaticCheckpoint(AttachedDatabase &db, const UndoBufferProperties &properties) {
 	if (is_checkpoint_transaction) {
 		return false;

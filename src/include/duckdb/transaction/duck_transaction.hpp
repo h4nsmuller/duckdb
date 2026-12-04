@@ -25,6 +25,7 @@ class StorageLockKey;
 class StorageCommitState;
 struct UndoBufferProperties;
 struct WrittenRows;
+struct DataTableInfo;
 
 struct CommitInfo {
 	transaction_t commit_id;
@@ -95,6 +96,8 @@ public:
 
 	bool ChangesMade();
 	UndoBufferProperties GetUndoProperties();
+	//! Returns the row ids of the rows that this transaction deleted from the table
+	vector<row_t> GetDeletedRows(const DataTableInfo &table_info);
 
 	//! Pushes the undo entry of a delete (DELETE_TUPLE) or of an update's markers (UPDATE_ROWS) in one vector
 	void PushWrite(UndoFlags type, DuckTableEntry &table_entry, RowVersionManager &info, idx_t vector_idx,

@@ -315,6 +315,9 @@ public:
 	shared_ptr<IndexEntry> FinishIndexBuild(ClientContext &context, DuckTransaction &transaction,
 	                                        unique_ptr<BoundIndex> index, idx_t index_oid,
 	                                        ConstraintCheckMode check_mode);
+	//! Adds the rows that the transaction deleted before it built the index to the transaction-local delete index
+	void AppendDeletedRowsToDeleteIndex(ClientContext &context, DuckTransaction &transaction,
+	                                    const IndexEntry &index_entry);
 	//! Adds a building entry for the index, whose deltas receive later commits
 	shared_ptr<IndexEntry> AddBuildingIndex(DuckTransaction &transaction, const BoundIndex &index_template);
 

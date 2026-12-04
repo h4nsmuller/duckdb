@@ -161,6 +161,26 @@ UndoBufferProperties UndoBuffer::GetProperties() {
 	return properties;
 }
 
+vector<row_t> UndoBuffer::GetDeletedRows(const DataTableInfo &table_info) {
+	vector<row_t> result;
+	IteratorState iterator_state;
+	IterateEntries(iterator_state, [&](UndoFlags entry_type, data_ptr_t data) {
+		if (entry_type != UndoFlags::DELETE_TUPLE) {
+			return;
+		}
+		auto info = reinterpret_cast<DeleteInfo *>(data);
+		// the versions of an altered table share the table info
+		if (info->table->GetStorage().GetDataTableInfo().get() != &table_info) {
+			return;
+		}
+		for (idx_t i = 0; i < info->count; i++) {
+			auto row_offset = info->is_consecutive ? i : info->GetRows()[i];
+			result.push_back(UnsafeNumericCast<row_t>(info->base_row + row_offset));
+		}
+	});
+	return result;
+}
+
 void UndoBuffer::Cleanup(VisibilityBound lowest_visibility_bound) {
 	// garbage collect everything in the Undo Chunk
 	// this should only happen if

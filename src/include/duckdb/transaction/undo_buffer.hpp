@@ -23,6 +23,7 @@ class StorageCommitState;
 class WriteAheadLog;
 struct UndoBufferPointer;
 struct CommitInfo;
+struct DataTableInfo;
 
 struct UndoBufferProperties {
 	idx_t estimated_size = 0;
@@ -53,6 +54,8 @@ public:
 
 	bool ChangesMade();
 	UndoBufferProperties GetProperties();
+	//! Returns the row ids of the rows that the transaction deleted from the table
+	vector<row_t> GetDeletedRows(const DataTableInfo &table_info);
 
 	//! Cleanup the undo buffer
 	void Cleanup(VisibilityBound lowest_visibility_bound);

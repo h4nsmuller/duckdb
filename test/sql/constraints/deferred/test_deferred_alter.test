@@ -141,7 +141,7 @@ NOT NULL constraint failed
 statement ok
 ROLLBACK;
 
-# FIXME: deletes made before the constraint is added are not in its delete index, so reinserting the key is a false duplicate
+# deletes made before the constraint is added are in its delete index, so the key can be inserted again
 statement ok
 CREATE TABLE deleted_before_alter(i INTEGER);
 
@@ -156,6 +156,20 @@ DELETE FROM deleted_before_alter WHERE i = 1;
 
 statement ok
 ALTER TABLE deleted_before_alter ADD UNIQUE(i) DEFERRED;
+
+statement ok
+INSERT INTO deleted_before_alter VALUES (1);
+
+statement ok
+COMMIT;
+
+query I
+SELECT i FROM deleted_before_alter
+----
+1
+
+statement ok
+BEGIN TRANSACTION;
 
 statement ok
 INSERT INTO deleted_before_alter VALUES (1);
