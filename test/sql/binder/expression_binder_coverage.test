@@ -6,7 +6,7 @@ statement ok
 CREATE TABLE binder_values(i INTEGER, j INTEGER);
 
 statement error
-ALTER TABLE binder_values ALTER i TYPE BIGINT USING (SELECT 1);
+ALTER TABLE binder_values ALTER i TYPE USING (SELECT 1);
 ----
 cannot use subquery in alter statement
 

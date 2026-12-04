@@ -194,7 +194,7 @@ ALTER TABLE old.t ADD COLUMN k VARCHAR DEFAULT CAST({'': 1} AS VARCHAR);
 Empty STRUCT member names in stored expressions are not supported in storage versions prior to v2.1.0
 
 statement error
-ALTER TABLE old.t ALTER i TYPE BIGINT USING struct_extract({'': i}, '');
+ALTER TABLE old.t ALTER i TYPE USING struct_extract({'': i}, '');
 ----
 Empty STRUCT member names in stored expressions are not supported in storage versions prior to v2.1.0
 

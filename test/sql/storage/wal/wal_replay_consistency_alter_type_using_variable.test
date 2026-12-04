@@ -1,0 +1,67 @@
+# name: test/sql/storage/wal/wal_replay_consistency_alter_type_using_variable.test
+# description: WAL replay of ALTER TYPE ... USING an expression that reads a variable of the connection
+# group: [wal]
+
+statement ok
+ATTACH '{TEST_DIR}/wal_replay_consistency_alter_type_using_variable.db' AS db1;
+
+statement ok
+USE db1;
+
+statement ok
+PRAGMA disable_checkpoint_on_shutdown;
+
+statement ok
+SET wal_autocheckpoint='1TB'
+
+statement ok
+CREATE TABLE t(i INTEGER NOT NULL, j INTEGER);
+
+statement ok
+INSERT INTO t VALUES (1, 100), (2, 200);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+SET VARIABLE factor = 10;
+
+statement ok
+ALTER TABLE t ALTER i TYPE BIGINT USING i * getvariable('factor');
+
+statement ok
+ALTER TABLE t ALTER j TYPE BIGINT USING j + getvariable('factor');
+
+query II
+SELECT i, j FROM t ORDER BY j;
+----
+10	110
+20	210
+
+statement ok
+RESET VARIABLE factor;
+
+# replay the WAL
+statement ok
+USE memory;
+
+statement ok
+DETACH db1;
+
+statement ok
+ATTACH '{TEST_DIR}/wal_replay_consistency_alter_type_using_variable.db' AS db1;
+
+statement ok
+USE db1;
+
+query II
+SELECT i, j FROM t ORDER BY j;
+----
+10	110
+20	210
+
+# the NOT NULL constraint is kept
+statement error
+INSERT INTO t VALUES (NULL, 1);
+----
+NOT NULL constraint failed

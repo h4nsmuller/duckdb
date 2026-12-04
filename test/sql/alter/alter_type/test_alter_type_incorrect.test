@@ -16,22 +16,61 @@ Binder Error: Table "test" does not have a column with name "blabla"
 
 # expression error
 statement error
-ALTER TABLE test ALTER i SET TYPE VARCHAR USING blabla
+ALTER TABLE test ALTER i SET TYPE USING blabla
 ----
 Binder Error: Table does not contain column "blabla" referenced
 
 # cannot use aggregates/window functions
 statement error
-ALTER TABLE test ALTER i SET TYPE VARCHAR USING SUM(i)
+ALTER TABLE test ALTER i SET TYPE USING SUM(i)
 ----
 Binder Error: aggregate functions are not allowed in alter statement
 
 statement error
-ALTER TABLE test ALTER i SET TYPE VARCHAR USING row_id() OVER ()
+ALTER TABLE test ALTER i SET TYPE USING row_id() OVER ()
 ----
 Binder Error: window functions are not allowed in alter statement
 
 statement error
-ALTER TABLE test ALTER i SET TYPE VARCHAR USING othertable.j
+ALTER TABLE test ALTER i SET TYPE USING othertable.j
 ----
 Binder Error: Table does not contain column "othertable" referenced
+
+# with a target type the USING expression is materialized by an UPDATE, which reports these errors
+statement error
+ALTER TABLE test ALTER i SET TYPE VARCHAR USING blabla
+----
+Binder Error: Referenced column "blabla" not found
+
+statement error
+ALTER TABLE test ALTER i SET TYPE VARCHAR USING SUM(i)
+----
+Binder Error: aggregate functions are not allowed in UPDATE
+
+statement error
+ALTER TABLE test ALTER i SET TYPE VARCHAR USING row_id() OVER ()
+----
+Binder Error: window functions are not allowed in UPDATE
+
+statement error
+ALTER TABLE test ALTER i SET TYPE VARCHAR USING othertable.j
+----
+Binder Error: Referenced table "othertable" not found
+
+statement error
+ALTER TABLE test ALTER blabla SET TYPE VARCHAR USING i
+----
+Binder Error: Table "test" does not have a column with name "blabla"
+
+# a failed ALTER leaves the table as it was
+query II
+SELECT * FROM test ORDER BY ALL
+----
+1	1
+2	2
+
+query II
+SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'test' ORDER BY ordinal_position
+----
+i	INTEGER
+j	INTEGER
