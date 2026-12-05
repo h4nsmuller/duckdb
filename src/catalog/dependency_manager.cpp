@@ -571,6 +571,19 @@ void DependencyManager::VerifyExistence(CatalogTransaction transaction, CatalogT
 		throw DependencyException("Could not commit creation of dependency, subject %s has been deleted",
 		                          object.SourceInfo().name);
 	}
+	if (subject.flags.IsOwnership()) {
+		// The rules of an ownership link were checked when the statement ran: check the owned entry and the rules
+		// again, against everything that has been committed since
+		auto owner = LookupEntry(transaction, object.SourceInfo());
+		auto owned_entry = LookupEntry(transaction, object.EntryInfo());
+		if (owner && !owned_entry) {
+			throw DependencyException("Could not commit creation of dependency, subject %s has been deleted",
+			                          object.EntryInfo().name);
+		}
+		if (owner && owned_entry) {
+			VerifyOwnership(transaction, *owner, *owned_entry);
+		}
+	}
 	// The subject still exists by name - check if it is the same object the dependency was created against
 	if (!subject.flags.IsOwnership() && subject.oid.IsValid() && lookup_result.result &&
 	    lookup_result.result->oid != subject.oid.GetIndex()) {
@@ -868,7 +881,16 @@ void DependencyManager::AddOwnership(CatalogTransaction transaction, CatalogEntr
 	if (IsSystemEntry(entry) || IsSystemEntry(owner)) {
 		return;
 	}
+	VerifyOwnership(transaction, owner, entry);
 
+	DependencyInfo info {
+	    /*dependent = */ DependencyDependent {GetLookupProperties(owner), DependencyDependentFlags().SetOwnedBy()},
+	    /*subject = */ DependencySubject {GetLookupProperties(entry), DependencySubjectFlags().SetOwnership(),
+	                                      optional_idx()}};
+	CreateDependency(transaction, info);
+}
+
+void DependencyManager::VerifyOwnership(CatalogTransaction transaction, CatalogEntry &owner, CatalogEntry &entry) {
 	// If the owner is already owned by something else, throw an error
 	const auto owner_info = GetLookupProperties(owner);
 	ScanDependents(transaction, owner_info, [&](DependencyEntry &dep) {
@@ -910,12 +932,6 @@ void DependencyManager::AddOwnership(CatalogTransaction transaction, CatalogEntr
 			throw DependencyException("%s is already owned by %s", entry.name, dep.name);
 		}
 	});
-
-	DependencyInfo info {
-	    /*dependent = */ DependencyDependent {GetLookupProperties(owner), DependencyDependentFlags().SetOwnedBy()},
-	    /*subject = */ DependencySubject {GetLookupProperties(entry), DependencySubjectFlags().SetOwnership(),
-	                                      optional_idx()}};
-	CreateDependency(transaction, info);
 }
 
 static string FormatString(const MangledEntryName &mangled) {
