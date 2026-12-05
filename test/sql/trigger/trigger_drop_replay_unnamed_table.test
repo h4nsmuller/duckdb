@@ -1,4 +1,4 @@
-# name: test/sql/trigger/drop_trigger_empty_table_name_wal.test
+# name: test/sql/trigger/trigger_drop_replay_unnamed_table.test
 # description: Test that dropping a trigger of a table named "" is replayed from the WAL
 # group: [trigger]
 
@@ -9,7 +9,7 @@ statement ok
 PRAGMA disable_checkpoint_on_shutdown;
 
 statement ok
-ATTACH '{TEST_DIR}/drop_trigger_empty_table_name_wal.db' AS triggerdb;
+ATTACH '{TEST_DIR}/trigger_drop_replay_unnamed_table.db' AS triggerdb;
 
 statement ok
 USE triggerdb;
@@ -50,7 +50,7 @@ statement ok
 DETACH triggerdb;
 
 statement ok
-ATTACH '{TEST_DIR}/drop_trigger_empty_table_name_wal.db' AS triggerdb;
+ATTACH '{TEST_DIR}/trigger_drop_replay_unnamed_table.db' AS triggerdb;
 
 query TT
 SELECT trigger_name, table_name FROM duckdb_triggers() WHERE database_name = 'triggerdb' ORDER BY trigger_name;
@@ -81,7 +81,7 @@ statement ok
 DETACH triggerdb;
 
 statement ok
-ATTACH '{TEST_DIR}/drop_trigger_empty_table_name_wal.db' AS triggerdb;
+ATTACH '{TEST_DIR}/trigger_drop_replay_unnamed_table.db' AS triggerdb;
 
 query I
 SELECT COUNT(*) FROM duckdb_triggers() WHERE database_name = 'triggerdb';
