@@ -1,4 +1,4 @@
-# name: test/sql/constraints/check/check_dot_call_dml.test
+# name: test/sql/constraints/check/check_method_call_update_delete.test
 # description: UPDATE, DELETE, MERGE and upserts on a table whose CHECK constraint holds a dot call (x.abs())
 # group: [check]
 
