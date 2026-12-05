@@ -1185,13 +1185,16 @@ void WriteAheadLogDeserializer::ReplayDropTrigger() {
 	if (DeserializeOnly()) {
 		return;
 	}
-	if (table_name.empty()) {
+	// the trigger lives in the same (possibly nested) schema as its base table
+	// an empty table name is not written to the WAL: the entry is then either the trigger of a table that is named
+	// "", or it is missing its base table
+	auto if_not_found = table_name.empty() ? OnEntryNotFound::RETURN_NULL : OnEntryNotFound::THROW_EXCEPTION;
+	auto table = Catalog::GetEntry<TableCatalogEntry>(context, info.GetQualifiedName().WithName(std::move(table_name)),
+	                                                  if_not_found);
+	if (!table) {
 		throw DataCorruptionException("Corrupt WAL file: drop trigger entry is missing its base table");
 	}
-	// the trigger lives in the same (possibly nested) schema as its base table
-	auto &table =
-	    Catalog::GetEntry<TableCatalogEntry>(context, info.GetQualifiedName().WithName(std::move(table_name)));
-	auto &duck_table = table.Cast<DuckTableEntry>();
+	auto &duck_table = table->Cast<DuckTableEntry>();
 	auto transaction = catalog.GetCatalogTransaction(context);
 	duck_table.DropTrigger(transaction, info.GetQualifiedName().Name(), info.cascade);
 }
