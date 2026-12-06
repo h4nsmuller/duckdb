@@ -1355,7 +1355,8 @@ static string ExtractCollation(const vector<unique_ptr<Expression>> &children) {
 
 //! Pushes the collations of the arguments into the children, returns the collation to propagate to the return type
 static string PushCollations(ClientContext &context, BoundSimpleFunction &bound_function,
-                             vector<unique_ptr<Expression>> &children, CollationType type, bool is_index_key) {
+                             vector<unique_ptr<Expression>> &children, CollationType type, bool is_index_key,
+                             bool declares_map) {
 	FunctionCollations collations;
 	auto &argument_types = bound_function.GetArguments();
 	for (idx_t i = 0; i < children.size(); i++) {
@@ -1379,8 +1380,9 @@ static string PushCollations(ClientContext &context, BoundSimpleFunction &bound_
 			// if this is a varchar type - propagate the collation
 			arg->SetReturnType(collated_type);
 		}
-		// now push the actual collation handling
-		if (ExpressionBinder::PushCollation(context, arg, collated_type, type)) {
+		// now push the actual collation handling: the keys of an index cannot hold the lambda function the entries
+		// of a MAP are pushed through, and a function that declares a MAP parameter is handed a MAP
+		if (ExpressionBinder::PushCollation(context, arg, collated_type, type, !is_index_key && !declares_map)) {
 			// Normalization can change field types, so do not cast back to the original argument type.
 			arg_type = arg->GetReturnType();
 		}
@@ -1391,13 +1393,14 @@ static string PushCollations(ClientContext &context, BoundSimpleFunction &bound_
 //! Pushes collations into the children (if required), returns the collation to propagate to the return type
 static string PushArgumentCollations(ClientContext &context, BoundSimpleFunction &bound_function,
                                      const FunctionProperties &props, vector<unique_ptr<Expression>> &children,
-                                     bool is_index_key) {
+                                     bool is_index_key, bool declares_map) {
 	switch (props.GetCollationHandling()) {
 	case FunctionCollationHandling::IGNORE_COLLATIONS:
 	case FunctionCollationHandling::PROPAGATE_COLLATIONS:
 		return string();
 	case FunctionCollationHandling::PUSH_COMBINABLE_COLLATIONS:
-		return PushCollations(context, bound_function, children, CollationType::COMBINABLE_COLLATIONS, is_index_key);
+		return PushCollations(context, bound_function, children, CollationType::COMBINABLE_COLLATIONS, is_index_key,
+		                      declares_map);
 	case FunctionCollationHandling::PUSH_DISTINCT_COLLATIONS:
 		throw InternalException("PUSH_DISTINCT_COLLATIONS is only supported for aggregate functions");
 	default:
@@ -1510,8 +1513,13 @@ FunctionBinder::ResolveScalarFunctionTypes(const FunctionBinding &binding, vecto
 	}
 	if (!arguments_collated) {
 		const bool is_index_key = binder && binder->IsBindingIndexKey();
-		result.pushed_collation =
-		    PushArgumentCollations(context, bound_function, bound_function.GetProperties(), arguments, is_index_key);
+		// a function that declares a MAP parameter is handed the MAP, a template or ANY parameter its comparison key
+		bool declares_map = false;
+		for (auto &parameter : function.GetSignature().GetParameters()) {
+			declares_map = declares_map || TypeVisitor::Contains(parameter.GetType(), LogicalTypeId::MAP);
+		}
+		result.pushed_collation = PushArgumentCollations(context, bound_function, bound_function.GetProperties(),
+		                                                 arguments, is_index_key, declares_map);
 	}
 	CastToFunctionArguments(bound_function.GetName(), bound_function.GetArguments(), arguments);
 	return result;
@@ -1698,10 +1706,12 @@ FunctionBinder::BindAggregateFunction(FunctionBinding binding, vector<unique_ptr
 	if (aggr_type == AggregateType::DISTINCT &&
 	    function->GetCollationHandling() == FunctionCollationHandling::PUSH_DISTINCT_COLLATIONS) {
 		for (auto &child : children) {
-			ExpressionBinder::PushCollation(context, child, child->GetReturnType());
+			ExpressionBinder::PushCollation(context, child, child->GetReturnType(), CollationType::ALL_COLLATIONS,
+			                                false);
 		}
 		for (auto &argument : keyword_args) {
-			ExpressionBinder::PushCollation(context, argument.second, argument.second->GetReturnType());
+			ExpressionBinder::PushCollation(context, argument.second, argument.second->GetReturnType(),
+			                                CollationType::ALL_COLLATIONS, false);
 		}
 		// the arguments are replaced by their comparison keys, which may be of other types
 		binding = MatchFunction(function, children, keyword_args);

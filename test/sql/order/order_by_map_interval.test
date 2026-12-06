@@ -1,0 +1,498 @@
+# name: test/sql/order/order_by_map_interval.test
+# description: A MAP that holds an INTERVAL orders as the comparison operators compare it
+# group: [order]
+
+# the same 2049 rows in two tables, the two small rows in different positions (across the 2048-row vector)
+statement ok
+CREATE TABLE t1 AS SELECT range AS id, MAP {1: CASE WHEN range = 0 THEN INTERVAL '1 month' WHEN range = 2048 THEN INTERVAL '45 days' ELSE INTERVAL '10 years' END} AS m FROM range(2049)
+
+statement ok
+CREATE TABLE t2 AS SELECT range AS id, MAP {1: CASE WHEN range = 1 THEN INTERVAL '45 days' WHEN range = 2048 THEN INTERVAL '1 month' ELSE INTERVAL '10 years' END} AS m FROM range(2049)
+
+# the comparison operators: 45 days is 1 month 15 days, 30 days is 1 month
+query II
+SELECT MAP {1: INTERVAL '45 days'} < MAP {1: INTERVAL '1 month'}, MAP {1: INTERVAL '30 days'} = MAP {1: INTERVAL '1 month'}
+----
+false	true
+
+# the full sort, the Top-N and its boundary filter answer one first row, the one of the comparison operators
+query I
+SELECT m FROM t1 ORDER BY m LIMIT (SELECT 1)
+----
+{1=1 month}
+
+query I
+SELECT m FROM t1 ORDER BY m LIMIT 1
+----
+{1=1 month}
+
+query I
+SELECT m FROM t2 ORDER BY m LIMIT 1
+----
+{1=1 month}
+
+query II
+SELECT id, m FROM t1 ORDER BY m LIMIT 2
+----
+0	{1=1 month}
+2048	{1=45 days}
+
+query II
+SELECT id, m FROM t2 ORDER BY m LIMIT 2
+----
+2048	{1=1 month}
+1	{1=45 days}
+
+query II
+SELECT id, m FROM t2 ORDER BY m DESC, id LIMIT 2 OFFSET 2047
+----
+1	{1=45 days}
+2048	{1=1 month}
+
+# min / max / arg_min / arg_max return the MAP itself
+query IIII
+SELECT min(m), max(m), arg_min(id, m), arg_max(id, m) FROM t1 WHERE id IN (0, 2048)
+----
+{1=1 month}	{1=45 days}	0	2048
+
+query III
+SELECT min(m), arg_min(id, m), typeof(min(m)) FROM t2
+----
+{1=1 month}	2048	MAP(INTEGER, INTERVAL)
+
+query II
+SELECT min(m, 2), arg_min(id, m, 2) FROM t2
+----
+[{1=1 month}, {1=45 days}]	[2048, 1]
+
+# NULL map, empty map, NULL value, several entries
+statement ok
+CREATE TABLE s (id INTEGER, m MAP(INTEGER, INTERVAL))
+
+statement ok
+INSERT INTO s VALUES (1, MAP {1: INTERVAL '45 days'}), (2, MAP {1: INTERVAL '1 month'}), (3, MAP {1: INTERVAL '30 days'}), (4, NULL), (5, MAP {}), (6, MAP {1: NULL}), (7, MAP {1: INTERVAL '1 month', 2: INTERVAL '45 days'}), (8, MAP {1: INTERVAL '30 days', 2: INTERVAL '1 month'})
+
+query II
+SELECT id, m FROM s ORDER BY m, id
+----
+5	{}
+2	{1=1 month}
+3	{1=30 days}
+8	{1=30 days, 2=1 month}
+7	{1=1 month, 2=45 days}
+1	{1=45 days}
+6	{1=NULL}
+4	NULL
+
+query I
+SELECT id FROM s ORDER BY m DESC NULLS FIRST, id
+----
+4
+6
+1
+7
+8
+2
+3
+5
+
+query I
+SELECT id FROM s ORDER BY m NULLS FIRST, id DESC LIMIT 4
+----
+4
+5
+3
+2
+
+# no two rows stand in an order the comparison operators contradict
+query I
+SELECT count(*) FROM (SELECT m, row_number() OVER (ORDER BY m, id) AS rn FROM s) a JOIN (SELECT m, row_number() OVER (ORDER BY m, id) AS rn FROM s) b ON a.rn < b.rn WHERE a.m > b.m
+----
+0
+
+query III
+SELECT id, rank() OVER (ORDER BY m), count(*) OVER (ORDER BY m RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM s ORDER BY id
+----
+1	6	6
+2	2	3
+3	2	3
+4	8	8
+5	1	1
+6	7	7
+7	5	5
+8	4	4
+
+query II
+SELECT list(id ORDER BY m, id), first(id ORDER BY m DESC, id) FROM s
+----
+[5, 2, 3, 8, 7, 1, 6, 4]	6
+
+# equal maps are one group, one distinct value, one join key (as before), and the values returned are the stored maps
+query I
+SELECT list(id ORDER BY id) FROM s GROUP BY m ORDER BY 1
+----
+[1]
+[2, 3]
+[4]
+[5]
+[6]
+[7]
+[8]
+
+query II
+SELECT count(DISTINCT m), count(*) FROM s
+----
+6	8
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT m FROM s WHERE id IN (2, 3))
+----
+1
+
+query I
+SELECT count(*) FROM (SELECT m FROM s WHERE id = 2 UNION SELECT m FROM s WHERE id = 3)
+----
+1
+
+query I
+SELECT count(*) FROM (SELECT m FROM s WHERE id IN (1, 2) EXCEPT SELECT m FROM s WHERE id = 3)
+----
+1
+
+query II
+SELECT a.id, b.id FROM s a JOIN s b ON a.m = b.m AND a.id < b.id ORDER BY 1, 2
+----
+2	3
+
+query II
+SELECT id, typeof(m) FROM (SELECT DISTINCT ON (m) m, id FROM s WHERE id IN (1, 2, 3) ORDER BY m, id DESC) ORDER BY id
+----
+1	MAP(INTEGER, INTERVAL)
+3	MAP(INTEGER, INTERVAL)
+
+query II
+SELECT hash(MAP {1: INTERVAL '30 days'}) = hash(MAP {1: INTERVAL '1 month'}), hash(m) = hash(MAP {1: INTERVAL '1 month'}) FROM s WHERE id = 3
+----
+true	true
+
+# the keys of set operations, PARTITION BY and count(DISTINCT) are compared for equality
+query I
+SELECT count(*) FROM (SELECT m FROM s WHERE id IN (1, 2) INTERSECT SELECT m FROM s WHERE id = 3)
+----
+1
+
+query II
+SELECT id, count(*) OVER (PARTITION BY m) FROM s WHERE id IN (1, 2, 3) ORDER BY id
+----
+1	1
+2	2
+3	2
+
+query I
+SELECT id FROM s WHERE m IN (SELECT m FROM s WHERE id = 3) ORDER BY id
+----
+2
+3
+
+# range join, ASOF join, BETWEEN
+query II
+SELECT a.id, count(*) FROM s a JOIN s b ON a.m < b.m GROUP BY a.id ORDER BY 1
+----
+1	1
+2	4
+3	4
+5	6
+7	2
+8	3
+
+query II
+SELECT a.id, b.id FROM s a ASOF JOIN (SELECT * FROM s WHERE id <> 3) b ON a.m > b.m ORDER BY 1
+----
+1	7
+2	5
+3	5
+6	1
+7	8
+8	2
+
+query I
+SELECT id FROM s WHERE m BETWEEN MAP {1: INTERVAL '30 days'} AND MAP {1: INTERVAL '31 days'} ORDER BY id
+----
+2
+3
+7
+8
+
+# quantified comparisons: the extremum is the one of the comparison operators, and the MAP itself is compared
+query I
+SELECT id FROM s WHERE m < ALL (SELECT m FROM s WHERE id IN (1, 7)) ORDER BY id
+----
+2
+3
+5
+8
+
+query I
+SELECT id FROM s WHERE m >= ANY (SELECT m FROM s WHERE id IN (1, 6)) ORDER BY id
+----
+1
+6
+
+query II
+SELECT MAP {1: INTERVAL '1 month'} < ALL (SELECT m FROM s WHERE id IN (1, 7)), MAP {1: INTERVAL '31 days'} < ALL (SELECT m FROM s WHERE id IN (1, 2))
+----
+true	false
+
+query II
+SELECT MAP {1: INTERVAL '45 days'} > ANY (SELECT m FROM s WHERE id IN (1, 3)), MAP {1: INTERVAL '29 days'} >= ANY (SELECT m FROM s WHERE id IN (1, 2))
+----
+true	false
+
+query II
+SELECT MAP {1: INTERVAL '30 days'} <= ALL (SELECT m FROM s WHERE id IN (1, 2)), MAP {1: INTERVAL '30 days'} >= ALL (SELECT m FROM s WHERE id IN (1, 2, 4))
+----
+true	false
+
+query II
+SELECT [MAP {1: INTERVAL '45 days'}] > ANY (SELECT [MAP {1: INTERVAL '1 month'}]), [MAP {1: INTERVAL '45 days'}] < ALL (SELECT [MAP {1: INTERVAL '1 month'}])
+----
+true	false
+
+# the subquery column takes the compared type before the extremum is taken: MAP types that differ, all six operators
+statement ok
+CREATE TABLE q (m MAP(INTEGER, INTERVAL))
+
+statement ok
+INSERT INTO q VALUES (MAP {7: INTERVAL '45 days'}), (MAP {7: INTERVAL '1 month'}), (MAP {6: INTERVAL '10 years'})
+
+query IIIIIII
+SELECT MAP {5::BIGINT: INTERVAL '1 month'} < ALL (SELECT m FROM q), MAP {7::BIGINT: INTERVAL '31 days'} < ALL (SELECT m FROM q), MAP {7::BIGINT: INTERVAL '31 days'} > ANY (SELECT m FROM q), MAP {7::BIGINT: INTERVAL '30 days'} <= ALL (SELECT m FROM q WHERE m > MAP {6: INTERVAL '11 years'}), MAP {7::BIGINT: INTERVAL '45 days'} >= ALL (SELECT m FROM q), MAP {7::BIGINT: INTERVAL '30 days'} = ANY (SELECT m FROM q), MAP {7::BIGINT: INTERVAL '30 days'} <> ALL (SELECT m FROM q)
+----
+true	false	true	true	true	true	false
+
+query IIIII
+SELECT MAP {7::BIGINT: INTERVAL '1 month'} < ALL (SELECT m FROM q WHERE false), MAP {7::BIGINT: INTERVAL '1 month'} > ANY (SELECT m FROM q WHERE false), MAP {7::BIGINT: INTERVAL '1 month'} < ALL (SELECT m FROM q UNION ALL SELECT NULL), NULL::MAP(BIGINT, INTERVAL) < ALL (SELECT m FROM q), MAP {7::BIGINT: INTERVAL '29 days'} < ALL (SELECT m FROM q WHERE m <> MAP {6: INTERVAL '10 years'} UNION ALL SELECT NULL)
+----
+true	false	false	NULL	NULL
+
+# the extremum is taken under the collations of the compared type: a collated field beside the MAP, on either side
+query II
+SELECT {'a': 'b' COLLATE NOCASE, 'm': MAP {1: INTERVAL '1 day'}} < ALL (SELECT {'a': x, 'm': MAP {1: INTERVAL '1 day'}} FROM (VALUES ('C'), ('a')) v(x)), {'a': 'b' COLLATE NOCASE, 'm': MAP {1: INTERVAL '1 day'}} > ANY (SELECT {'a': x, 'm': MAP {1: INTERVAL '1 day'}} FROM (VALUES ('C'), ('a')) v(x))
+----
+false	true
+
+query II
+SELECT {'a': 'b', 'm': MAP {1: INTERVAL '1 day'}} < ALL (SELECT {'a': x COLLATE NOCASE, 'm': MAP {1: INTERVAL '1 day'}} FROM (VALUES ('C'), ('a')) v(x)), {'a': 'B', 'm': MAP {1: INTERVAL '1 day'}} >= ALL (SELECT {'a': x COLLATE NOCASE, 'm': MAP {1: INTERVAL '1 day'}} FROM (VALUES ('b'), ('a')) v(x))
+----
+false	true
+
+query II
+SELECT {'a': 'b' COLLATE NOCASE, 'm': MAP {1: INTERVAL '1 day'}} < ALL (SELECT {'a': x COLLATE NOCASE, 'm': MAP {1: INTERVAL '1 day'}} FROM (VALUES ('C'), ('a')) v(x)), {'a': 'b', 'm': MAP {1: INTERVAL '1 day'}} < ALL (SELECT {'a': x, 'm': MAP {1: INTERVAL '1 day'}} FROM (VALUES ('C'), ('a')) v(x))
+----
+false	false
+
+# lists of maps
+query II
+SELECT list_sort([MAP {1: INTERVAL '45 days'}, MAP {1: INTERVAL '1 month'}]), list_reverse_sort([MAP {1: INTERVAL '1 month'}, MAP {1: INTERVAL '45 days'}])
+----
+[{1=1 month}, {1=45 days}]	[{1=45 days}, {1=1 month}]
+
+query III
+SELECT list_min([MAP {1: INTERVAL '45 days'}, MAP {1: INTERVAL '1 month'}]), list_max([MAP {1: INTERVAL '45 days'}, MAP {1: INTERVAL '1 month'}]), list_grade_up([MAP {1: INTERVAL '45 days'}, MAP {1: INTERVAL '1 month'}])
+----
+{1=1 month}	{1=45 days}	[2, 1]
+
+query II
+SELECT list_position([MAP {1: INTERVAL '1 month'}], MAP {1: INTERVAL '30 days'}), list_contains([MAP {1: INTERVAL '1 month'}], MAP {1: INTERVAL '30 days'})
+----
+1	true
+
+query II
+SELECT min(k), max(k) FROM (VALUES ([MAP {1: INTERVAL '45 days'}]), ([MAP {1: INTERVAL '1 month'}])) v(k)
+----
+[{1=1 month}]	[{1=45 days}]
+
+# INTERVAL keys, also at the edges of the normalization, and maps nested in lists, structs and maps
+query I
+SELECT k FROM (VALUES (MAP {INTERVAL '2147483647 months': 2}), (MAP {INTERVAL '2147483646 months 30 days': 1}), (MAP {INTERVAL '2147483647 months 1 day': 3}), (MAP {INTERVAL '-2147483648 months': 4})) v(k) ORDER BY k
+----
+{-178956970 years -8 months=4}
+{178956970 years 6 months 30 days=1}
+{178956970 years 7 months=2}
+{178956970 years 7 months 1 day=3}
+
+query I
+SELECT k FROM (VALUES (MAP {INTERVAL '45 days': 1}), (MAP {INTERVAL '1 month': 1}), (MAP {INTERVAL '30 days': 0})) v(k) ORDER BY k
+----
+{30 days=0}
+{1 month=1}
+{45 days=1}
+
+query I
+SELECT k FROM (VALUES ([MAP {1: [MAP {1: INTERVAL '45 days'}]}]), ([MAP {1: [MAP {1: INTERVAL '1 month'}]}]), ([MAP {1: [MAP {1: NULL}]}]), ([MAP {1: NULL}]), ([NULL]), (NULL), ([])) v(k) ORDER BY k
+----
+[]
+[{1=[{1=1 month}]}]
+[{1=[{1=45 days}]}]
+[{1=[{1=NULL}]}]
+[{1=NULL}]
+[NULL]
+NULL
+
+query I
+SELECT k FROM (VALUES ({'m': MAP {1: {'i': INTERVAL '45 days'}}}), ({'m': MAP {1: {'i': INTERVAL '1 month'}}}), ({'m': NULL})) v(k) ORDER BY k DESC
+----
+{'m': NULL}
+{'m': {1={'i': 45 days}}}
+{'m': {1={'i': 1 month}}}
+
+# the keys of an index hold no lambda function: an expression index over a MAP comparison binds as before
+statement ok
+CREATE TABLE ix (id INTEGER, m MAP(INTEGER, INTERVAL), s STRUCT(m MAP(INTEGER, INTERVAL)))
+
+statement ok
+INSERT INTO ix VALUES (1, MAP {1: INTERVAL '45 days'}, {'m': MAP {1: INTERVAL '45 days'}}), (2, MAP {1: INTERVAL '1 month'}, {'m': MAP {1: INTERVAL '1 month'}}), (3, MAP {1: INTERVAL '30 days'}, {'m': MAP {1: INTERVAL '30 days'}})
+
+statement ok
+CREATE INDEX ix_lt ON ix ((m < MAP {1: INTERVAL '40 days'}))
+
+statement ok
+CREATE INDEX ix_between ON ix ((m BETWEEN MAP {1: INTERVAL '10 days'} AND MAP {1: INTERVAL '40 days'}))
+
+statement ok
+CREATE INDEX ix_in ON ix ((m IN (MAP {1: INTERVAL '30 days'})))
+
+statement ok
+CREATE INDEX ix_struct ON ix ((s < {'m': MAP {1: INTERVAL '40 days'}}))
+
+statement ok
+CREATE INDEX ix_case ON ix ((CASE m WHEN MAP {1: INTERVAL '30 days'} THEN 1 ELSE 0 END))
+
+statement ok
+CREATE INDEX ix_hash ON ix ((hash(m)))
+
+statement ok
+CREATE INDEX ix_contains ON ix ((list_contains([m], MAP {1: INTERVAL '30 days'})))
+
+statement ok
+CREATE UNIQUE INDEX ix_unique ON ix ((m = MAP {1: INTERVAL '45 days'}), id)
+
+statement ok
+INSERT INTO ix VALUES (4, MAP {1: INTERVAL '31 days'}, {'m': MAP {1: INTERVAL '31 days'}})
+
+query I
+SELECT id FROM ix WHERE m < MAP {1: INTERVAL '40 days'} ORDER BY id
+----
+2
+3
+4
+
+query I
+SELECT id FROM ix WHERE (m < MAP {1: INTERVAL '40 days'}) = true ORDER BY id
+----
+2
+3
+4
+
+query I
+SELECT id FROM ix WHERE m IN (MAP {1: INTERVAL '30 days'}) ORDER BY id
+----
+2
+3
+
+query I
+SELECT id FROM ix WHERE m BETWEEN MAP {1: INTERVAL '10 days'} AND MAP {1: INTERVAL '40 days'} ORDER BY id
+----
+2
+3
+4
+
+query I
+SELECT id FROM ix WHERE s < {'m': MAP {1: INTERVAL '40 days'}} ORDER BY id
+----
+2
+3
+4
+
+query I
+SELECT id FROM ix ORDER BY m, id
+----
+2
+3
+4
+1
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE table_name = 'ix'
+----
+8
+
+# a collation does not reach into a MAP, and a TIMETZ in a MAP compares and orders by its bytes (as before)
+query III
+SELECT MAP {1: 'b' COLLATE NOCASE} = MAP {1: 'B' COLLATE NOCASE}, MAP {1: 'b' COLLATE NOCASE} < MAP {1: 'C' COLLATE NOCASE}, ['b' COLLATE NOCASE] = ['B' COLLATE NOCASE]
+----
+false	false	true
+
+query I
+SELECT k FROM (VALUES (MAP {1: 'b' COLLATE NOCASE}), (MAP {1: 'C'}), (MAP {1: 'A'})) v(k) ORDER BY k
+----
+{1=A}
+{1=C}
+{1=b}
+
+query I
+SELECT MAP {1: 'b' COLLATE NOCASE} < ALL (SELECT k FROM (VALUES (MAP {1: 'C'}), (MAP {1: 'a'})) v(k))
+----
+false
+
+query II
+SELECT MAP {1: TIMETZ '11:00:00+00'} < MAP {1: TIMETZ '12:00:00+02'}, [TIMETZ '11:00:00+00'] < [TIMETZ '12:00:00+02']
+----
+true	false
+
+query I
+SELECT k FROM (VALUES (MAP {1: TIMETZ '11:00:00+00'}), (MAP {1: TIMETZ '12:00:00+02'}), (MAP {1: TIMETZ '09:30:00-01'})) v(k) ORDER BY k
+----
+{1='09:30:00-01'}
+{1='11:00:00+00'}
+{1='12:00:00+02'}
+
+# a MAP that holds an INTERVAL beside another leaf that takes a push (a collated VARCHAR, a TIMETZ) is ordered as before:
+# the list of entries its key would be must not gain a collation when it is pushed a second time
+query I
+SELECT k FROM (VALUES (MAP {'b' COLLATE NOCASE: INTERVAL '45 days'}), (MAP {'b': INTERVAL '1 month'}), (MAP {'C': INTERVAL '1 day'}), (MAP {'a': INTERVAL '1 day'})) v(k) ORDER BY k
+----
+{C=1 day}
+{a=1 day}
+{b=45 days}
+{b=1 month}
+
+query II
+SELECT min(k), max(k) FROM (VALUES (MAP {1: {'t': TIMETZ '11:00:00+00', 'i': INTERVAL '45 days'}}), (MAP {1: {'t': TIMETZ '11:00:00+00', 'i': INTERVAL '1 month'}}), (MAP {1: {'t': TIMETZ '12:00:00+02', 'i': INTERVAL '1 day'}})) v(k)
+----
+{1={'t': '11:00:00+00', 'i': 45 days}}	{1={'t': '12:00:00+02', 'i': 1 day}}
+
+# a MAP that holds no INTERVAL is ordered as before
+query I
+SELECT k FROM (VALUES (MAP {2: 'b'}), (MAP {1: 'c'}), (MAP {1: 'B'}), (NULL), (MAP {})) v(k) ORDER BY k
+----
+{}
+{1=B}
+{1=c}
+{2=b}
+NULL
+
+# a compared type without such a MAP takes its extremum as before: over the subquery column, cast afterwards
+statement ok
+CREATE TYPE quantified_enum AS ENUM ('z', 'a')
+
+query III
+SELECT TIMESTAMP '2020-01-01 00:00:00' > ANY (SELECT x FROM (VALUES (DATE '2019-01-01'), (DATE '5881580-07-10')) t(x)), 'b' < ALL (SELECT x::quantified_enum FROM (VALUES ('z'), ('a')) t(x)), 1.50::DECIMAL(38,2) > ANY (SELECT x FROM (VALUES (1::DECIMAL(38,0)), (99999999999999999999999999999999999999::DECIMAL(38,0))) t(x))
+----
+true	true	true
+
+# a STRUCT that holds such a MAP beside a TIMETZ takes the branch of the MAP
+query II
+SELECT {'t': TIMETZ '11:00:00+00', 'm': MAP {1: INTERVAL '45 days'}} > ANY (SELECT {'t': TIMETZ '11:00:00+00', 'm': m} FROM q WHERE m = MAP {7: INTERVAL '1 month'}), {'t': TIMETZ '11:00:00+00', 'm': MAP {7: INTERVAL '31 days'}} < ALL (SELECT {'t': TIMETZ '11:00:00+00', 'm': m} FROM q WHERE m <> MAP {6: INTERVAL '10 years'})
+----
+false	false

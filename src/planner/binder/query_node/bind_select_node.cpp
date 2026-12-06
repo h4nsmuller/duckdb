@@ -369,7 +369,9 @@ void Binder::BindModifiers(BoundQueryNode &result, TableIndex table_index, const
 				}
 			}
 			for (auto &expr : distinct.target_distincts) {
-				ExpressionBinder::PushCollation(context, expr, expr->GetReturnType());
+				// DISTINCT ON compares for equality: a MAP is not rebuilt for it
+				ExpressionBinder::PushCollation(context, expr, expr->GetReturnType(), CollationType::ALL_COLLATIONS,
+				                                false);
 			}
 			break;
 		}
@@ -662,7 +664,9 @@ BoundStatement Binder::BindSelectNode(SelectNode &statement, BoundStatement from
 			unique_ptr<Expression> uncollated_expr = contains_subquery ? nullptr : bound_expr->Copy();
 
 			// push a potential collation, if necessary
-			bool requires_collation = ExpressionBinder::PushCollation(context, bound_expr, group_type);
+			// a group is compared for equality: a MAP is not rebuilt for it
+			bool requires_collation =
+			    ExpressionBinder::PushCollation(context, bound_expr, group_type, CollationType::ALL_COLLATIONS, false);
 			if (requires_collation && contains_subquery) {
 				uncollated_expr = group_binder.Bind(parsed_copy);
 			}
@@ -792,7 +796,7 @@ BoundStatement Binder::BindSelectNode(SelectNode &statement, BoundStatement from
 			// copy before pushing the collation, which can replace the expression
 			bool contains_subquery = expr->HasSubquery();
 			auto uncollated_expr = contains_subquery ? nullptr : expr->Copy();
-			if (ExpressionBinder::PushCollation(context, expr, return_type)) {
+			if (ExpressionBinder::PushCollation(context, expr, return_type, CollationType::ALL_COLLATIONS, false)) {
 				if (contains_subquery) {
 					// bound subqueries cannot be copied, so bind the select-list expression again
 					auto parsed_copy = bind_state.original_expressions[group_by_all_index]->Copy();

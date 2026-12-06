@@ -183,7 +183,10 @@ public:
 	                                             unique_ptr<Expression> right, ErrorData &error);
 
 	static bool PushCollation(ClientContext &context, unique_ptr<Expression> &source, const LogicalType &sql_type,
-	                          CollationType type = CollationType::ALL_COLLATIONS);
+	                          CollationType type = CollationType::ALL_COLLATIONS, bool push_maps = true);
+	//! Whether PushCollation turns a MAP of the type into the list of its entries
+	static bool PushesMapCollation(ClientContext &context, const LogicalType &sql_type,
+	                               CollationType type = CollationType::ALL_COLLATIONS);
 	static void TestCollation(ClientContext &context, const string &collation);
 
 	//! The query scopes an expression can be resolved against, innermost first: this binder followed by

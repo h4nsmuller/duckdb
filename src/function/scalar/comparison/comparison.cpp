@@ -8,6 +8,7 @@
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression_binder.hpp"
 
 namespace duckdb {
@@ -95,10 +96,17 @@ static unique_ptr<FunctionData> ComparisonBind(BindScalarFunctionInput &input) {
 		throw BinderException("Cannot compare values of type %s and type %s - an explicit cast is required",
 		                      left_type.ToString(), right_type.ToString());
 	}
+	// A MAP is rebuilt for its sort key only (a range comparison can become the condition of a merge join): the
+	// equality comparisons compare an INTERVAL inside a MAP normalized as they are. The keys of an index cannot hold
+	// the lambda function the entries of a MAP are pushed through.
+	const bool is_equality = TYPE == ExpressionType::COMPARE_EQUAL || TYPE == ExpressionType::COMPARE_NOTEQUAL ||
+	                         TYPE == ExpressionType::COMPARE_DISTINCT_FROM ||
+	                         TYPE == ExpressionType::COMPARE_NOT_DISTINCT_FROM;
+	const bool push_maps = !is_equality && !(input.HasBinder() && input.GetBinder().IsBindingIndexKey());
 	for (auto &argument : arguments) {
 		argument = BoundCastExpression::AddCastToType(context, std::move(argument), input_type,
 		                                              input_type.id() == LogicalTypeId::ENUM);
-		ExpressionBinder::PushCollation(context, argument, input_type);
+		ExpressionBinder::PushCollation(context, argument, input_type, CollationType::ALL_COLLATIONS, push_maps);
 	}
 	return nullptr;
 }
