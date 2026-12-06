@@ -58,8 +58,9 @@ LogicalType ExpressionBinder::ResolveCoalesceType(OperatorExpression &op, vector
 	for (auto &child : children) {
 		child = BoundCastExpression::AddCastToType(context, std::move(child), max_type);
 		if (is_in_operator) {
-			// If it's IN/NOT_IN operator, push collation functions.
-			ExpressionBinder::PushCollation(context, child, max_type);
+			// If it's IN/NOT_IN operator, push collation functions. A MAP is rebuilt for its sort key only: IN
+			// compares for equality, where an INTERVAL inside a MAP is compared normalized as it is.
+			ExpressionBinder::PushCollation(context, child, max_type, CollationType::ALL_COLLATIONS, false);
 		}
 	}
 	return max_type;

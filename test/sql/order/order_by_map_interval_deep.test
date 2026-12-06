@@ -1,0 +1,21 @@
+# name: test/sql/order/order_by_map_interval_deep.test
+# description: A MAP nested twelve deep over an INTERVAL binds and sorts at once
+# group: [order]
+
+# a MAP nested twelve deep binds and sorts at once: the push asks the type whether it holds an INTERVAL, once per level
+query I
+SELECT k FROM (VALUES (MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: INTERVAL '45 days'}}}}}}}}}}}}), (MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: INTERVAL '1 month'}}}}}}}}}}}})) v(k) ORDER BY k
+----
+{1={1={1={1={1={1={1={1={1={1={1={1=1 month}}}}}}}}}}}}
+{1={1={1={1={1={1={1={1={1={1={1={1=45 days}}}}}}}}}}}}
+
+query I
+SELECT min(k) = MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: INTERVAL '30 days'}}}}}}}}}}}} FROM (VALUES (MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: INTERVAL '45 days'}}}}}}}}}}}}), (MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: INTERVAL '1 month'}}}}}}}}}}}})) v(k)
+----
+true
+
+query I
+SELECT k = MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: INTERVAL '30 days'}}}}}}}}}}}} FROM (VALUES (MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: INTERVAL '45 days'}}}}}}}}}}}}), (MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: MAP {1: INTERVAL '1 month'}}}}}}}}}}}})) v(k) ORDER BY k DESC
+----
+false
+true

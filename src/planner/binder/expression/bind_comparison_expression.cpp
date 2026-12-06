@@ -15,9 +15,14 @@
 namespace duckdb {
 
 bool ExpressionBinder::PushCollation(ClientContext &context, unique_ptr<Expression> &source,
-                                     const LogicalType &sql_type, CollationType type) {
+                                     const LogicalType &sql_type, CollationType type, bool push_maps) {
 	auto &collation_binding = CollationBinding::Get(context);
-	return collation_binding.PushCollation(context, source, sql_type, type);
+	return collation_binding.PushCollation(context, source, sql_type, type, push_maps);
+}
+
+bool ExpressionBinder::PushesMapCollation(ClientContext &context, const LogicalType &sql_type, CollationType type) {
+	auto &collation_binding = CollationBinding::Get(context);
+	return collation_binding.PushesMapCollation(context, sql_type, type);
 }
 
 void ExpressionBinder::TestCollation(ClientContext &context, const string &collation) {

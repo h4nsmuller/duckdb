@@ -77,8 +77,15 @@ public:
 	DUCKDB_API static CollationBinding &Get(DatabaseInstance &db);
 
 	DUCKDB_API void RegisterCollation(CollationCallback callback);
+	//! Pushes the collation of the type into the expression. A MAP whose entries hold an INTERVAL (and no other type
+	//! that takes a collation) is pushed as the list of its entries, unless push_maps is false: an equality key
+	//! compares an INTERVAL inside a MAP normalized without that, and the keys of an index cannot hold the lambda
+	//! function it takes.
 	DUCKDB_API bool PushCollation(ClientContext &context, unique_ptr<Expression> &source, const LogicalType &sql_type,
-	                              CollationType type) const;
+	                              CollationType type, bool push_maps = true) const;
+	//! Whether PushCollation turns a MAP of the type (the type itself, or a MAP nested in its structs, lists and
+	//! arrays) into the list of its entries: the pushed expression then has no cast back to the type.
+	DUCKDB_API bool PushesMapCollation(ClientContext &context, const LogicalType &sql_type, CollationType type) const;
 
 private:
 	vector<CollationCallback> collations;

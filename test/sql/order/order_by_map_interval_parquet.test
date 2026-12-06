@@ -1,0 +1,57 @@
+# name: test/sql/order/order_by_map_interval_parquet.test
+# description: A MAP with equal keys, as a Parquet file can supply it, orders as the comparison operators compare it
+# group: [order]
+
+require parquet
+
+# the Parquet reader checks nothing about the keys of a MAP: four rows whose two keys are equal
+query I
+SELECT id FROM read_parquet('data/parquet-testing/map_interval_duplicate_keys.parquet') ORDER BY m
+----
+2
+3
+4
+1
+
+query IIII
+SELECT arg_min(id, m), arg_max(id, m), count(DISTINCT m), min(m) = max(m) FROM read_parquet('data/parquet-testing/map_interval_duplicate_keys.parquet')
+----
+2	1	4	false
+
+query II
+SELECT a.id, b.id FROM read_parquet('data/parquet-testing/map_interval_duplicate_keys.parquet') a JOIN read_parquet('data/parquet-testing/map_interval_duplicate_keys.parquet') b ON a.m < b.m ORDER BY 1, 2
+----
+2	1
+2	3
+2	4
+3	1
+3	4
+4	1
+
+query III
+SELECT id, row_number() OVER (ORDER BY m DESC), rank() OVER (ORDER BY m) FROM read_parquet('data/parquet-testing/map_interval_duplicate_keys.parquet') ORDER BY id
+----
+1	1	4
+2	4	1
+3	3	2
+4	2	3
+
+statement ok
+CREATE TABLE dup AS SELECT * FROM read_parquet('data/parquet-testing/map_interval_duplicate_keys.parquet')
+
+query I
+SELECT id FROM dup ORDER BY m DESC LIMIT 2
+----
+1
+4
+
+query I
+SELECT id FROM dup WHERE m < ALL (SELECT m FROM dup WHERE id IN (1, 4)) ORDER BY id
+----
+2
+3
+
+query III
+SELECT list(id ORDER BY m), len(list_sort(list(m))), list_position(list_sort(list(m)), min(m)) FROM dup
+----
+[2, 3, 4, 1]	4	1
