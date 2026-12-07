@@ -973,6 +973,37 @@ bool LogicalType::EqualValuesAreIdentical() const {
 	}
 }
 
+bool LogicalType::GroupedValuesAreIdentical() const {
+	switch (InternalType()) {
+	case PhysicalType::FLOAT:
+	case PhysicalType::DOUBLE:
+	case PhysicalType::INTERVAL:
+		return false;
+	case PhysicalType::STRUCT:
+		if (type_info_.get().type != LogicalTypeInfoType::STRUCT_TYPE_INFO) {
+			return false;
+		}
+		for (auto &child : StructType::GetChildTypes(*this)) {
+			if (!child.second.GroupedValuesAreIdentical()) {
+				return false;
+			}
+		}
+		return true;
+	case PhysicalType::LIST:
+		if (type_info_.get().type != LogicalTypeInfoType::LIST_TYPE_INFO) {
+			return false;
+		}
+		return ListType::GetChildType(*this).GroupedValuesAreIdentical();
+	case PhysicalType::ARRAY:
+		if (type_info_.get().type != LogicalTypeInfoType::ARRAY_TYPE_INFO) {
+			return false;
+		}
+		return ArrayType::GetChildType(*this).GroupedValuesAreIdentical();
+	default:
+		return true;
+	}
+}
+
 bool LogicalType::HasPhysicalType() const {
 	return !TypeVisitor::Contains(*this, [](const LogicalType &type) {
 		switch (type.InternalType()) {

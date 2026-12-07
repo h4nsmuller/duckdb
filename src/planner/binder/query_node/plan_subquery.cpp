@@ -26,6 +26,7 @@
 #include "duckdb/planner/joinside.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/function/function_binder.hpp"
+#include "duckdb/planner/subquery/domain_value_identity.hpp"
 #include "duckdb/planner/subquery/flatten_dependent_join.hpp"
 #include "duckdb/planner/subquery/has_volatile_expressions.hpp"
 #include "duckdb/common/enums/logical_operator_type.hpp"
@@ -458,9 +459,136 @@ static bool PerformDelimOnType(const LogicalType &type) {
 	return true;
 }
 
+//! Whether the expression is a reference to one of the columns a domain stands for. Inside the plan of a subquery
+//! such a reference has a depth above 0; in the condition of a pair-dependent join it stands at depth 0.
+static bool IsDomainColumn(const Expression &expr, const vector<ColumnBinding> &columns) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+		return false;
+	}
+	auto &colref = expr.Cast<BoundColumnRefExpression>();
+	return std::find(columns.begin(), columns.end(), colref.Binding()) != columns.end();
+}
+
+//! Whether the expression casts one of the columns from FLOAT / DOUBLE directly to an integer type, DECIMAL or
+//! BOOLEAN with the built-in cast: the target has one value for 0.0 and -0.0 and none for a NaN of either sign, so
+//! the cast answers alike for two values of one group of the domain. A registered cast need not.
+static bool IsGroupInvariantCast(ClientContext &context, const Expression &expr, const vector<ColumnBinding> &columns) {
+	if (!BoundCastExpression::IsCast(expr)) {
+		return false;
+	}
+	auto &cast = expr.Cast<BoundFunctionExpression>();
+	auto &child = BoundCastExpression::Child(cast);
+	if (!IsDomainColumn(child, columns)) {
+		return false;
+	}
+	auto &source = child.GetReturnType();
+	auto &target = BoundCastExpression::TargetType(cast);
+	if (source.HasAlias() || target.HasAlias()) {
+		return false;
+	}
+	if (source.id() != LogicalTypeId::FLOAT && source.id() != LogicalTypeId::DOUBLE) {
+		return false;
+	}
+	if (!target.IsIntegral() && target.id() != LogicalTypeId::DECIMAL && target.id() != LogicalTypeId::BOOLEAN) {
+		return false;
+	}
+	return !CastFunctionSet::Get(context).CanOverrideDefaultCast(source, target);
+}
+
+bool ExpressionOnlyComparesColumns(ClientContext &context, const Expression &expr,
+                                   const vector<ColumnBinding> &columns) {
+	if (IsGroupInvariantCast(context, expr, columns)) {
+		return true;
+	}
+	if (IsDomainColumn(expr, columns)) {
+		return false;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_SUBQUERY) {
+		auto &subquery = expr.Cast<BoundSubqueryExpression>();
+		for (auto &column : subquery.GetBinder()->correlated_columns) {
+			if (std::find(columns.begin(), columns.end(), column.binding) != columns.end()) {
+				return false;
+			}
+		}
+	}
+	const bool is_comparison = BoundComparisonExpression::IsComparison(expr);
+	bool only_compares = true;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		if (is_comparison && IsDomainColumn(child, columns)) {
+			return;
+		}
+		only_compares = only_compares && ExpressionOnlyComparesColumns(context, child, columns);
+	});
+	return only_compares;
+}
+
+//! Whether the plan of a subquery reads the outer columns only as operands of comparisons (or through a cast of
+//! IsGroupInvariantCast)
+static bool PlanOnlyComparesOuterColumns(ClientContext &context, const LogicalOperator &op,
+                                         const vector<ColumnBinding> &columns) {
+	bool only_compares = true;
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_ASOF_JOIN:
+	case LogicalOperatorType::LOGICAL_DELIM_JOIN:
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
+		auto &join = op.Cast<LogicalComparisonJoin>();
+		for (auto &cond : join.conditions) {
+			if (!cond.IsComparison()) {
+				only_compares =
+				    only_compares && ExpressionOnlyComparesColumns(context, cond.GetJoinExpression(), columns);
+				continue;
+			}
+			if (!IsDomainColumn(cond.GetLHS(), columns)) {
+				only_compares = only_compares && ExpressionOnlyComparesColumns(context, cond.GetLHS(), columns);
+			}
+			if (!IsDomainColumn(cond.GetRHS(), columns)) {
+				only_compares = only_compares && ExpressionOnlyComparesColumns(context, cond.GetRHS(), columns);
+			}
+		}
+		for (auto &expr : join.duplicate_eliminated_columns) {
+			only_compares = only_compares && ExpressionOnlyComparesColumns(context, *expr, columns);
+		}
+		for (auto &expr : op.expressions) {
+			only_compares = only_compares && ExpressionOnlyComparesColumns(context, *expr, columns);
+		}
+		break;
+	}
+	default:
+		LogicalOperatorVisitor::EnumerateExpressions(op, [&](const unique_ptr<Expression> *expr) {
+			only_compares = only_compares && ExpressionOnlyComparesColumns(context, **expr, columns);
+		});
+		break;
+	}
+	if (!only_compares) {
+		return false;
+	}
+	for (auto &child : op.children) {
+		if (!PlanOnlyComparesOuterColumns(context, *child, columns)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! Whether every outer row reads its own values through the duplicate-eliminated domain, which groups the correlated
+//! columns as stored and joins its result back on IS NOT DISTINCT FROM: each correlated column has a type whose
+//! groups hold one stored value, or the subquery only compares it. Otherwise the rows of a group (0.0 and -0.0,
+//! 1 month and 30 days) would all read the value the group kept.
+static bool DelimKeepsOuterValues(ClientContext &context, const CorrelatedColumns &correlated_columns,
+                                  optional_ptr<LogicalOperator> dependent_plan) {
+	vector<ColumnBinding> columns;
+	for (auto &col : correlated_columns) {
+		if (!col.type.GroupedValuesAreIdentical()) {
+			columns.push_back(col.binding);
+		}
+	}
+	return columns.empty() || (dependent_plan && PlanOnlyComparesOuterColumns(context, *dependent_plan, columns));
+}
+
 static bool PerformDuplicateElimination(Binder &binder, CorrelatedColumns &correlated_columns,
                                         optional_ptr<LogicalOperator> dependent_plan = nullptr) {
-	bool perform_delim = !dependent_plan || !HasVolatileExpressionsIgnoringError(*dependent_plan);
+	bool perform_delim = (!dependent_plan || !HasVolatileExpressionsIgnoringError(*dependent_plan)) &&
+	                     DelimKeepsOuterValues(binder.context, correlated_columns, dependent_plan);
 	if (perform_delim && !Settings::Get<EnableOptimizerSetting>(binder.context)) {
 		// if optimizations are disabled we always do a delim join
 		return true;
@@ -491,8 +619,9 @@ static unique_ptr<Expression> PlanCorrelatedSubquery(Binder &binder, BoundSubque
 	auto &correlated_columns = expr.GetBinder()->correlated_columns;
 	// Preserve the existing duplicate-elimination path for deterministic ANY queries. Volatile ANY queries require
 	// row identity for the same reason as other correlated subqueries: sharing one result between equal outer values
-	// changes their evaluation cardinality.
-	bool perform_delim = expr.GetSubqueryType() == SubqueryType::ANY && !HasVolatileExpressionsIgnoringError(*plan)
+	// changes their evaluation cardinality. So does a subquery that reads an outer value whose equal values differ.
+	bool perform_delim = expr.GetSubqueryType() == SubqueryType::ANY && !HasVolatileExpressionsIgnoringError(*plan) &&
+	                             DelimKeepsOuterValues(binder.context, correlated_columns, plan.get())
 	                         ? true
 	                         : PerformDuplicateElimination(binder, correlated_columns, plan);
 	D_ASSERT(expr.IsCorrelated());

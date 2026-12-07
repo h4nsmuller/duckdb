@@ -17,6 +17,7 @@
 #include "duckdb/planner/operator/logical_materialized_cte.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_window.hpp"
+#include "duckdb/planner/subquery/domain_value_identity.hpp"
 #include "duckdb/planner/subquery/recursive_dependent_join_planner.hpp"
 
 namespace duckdb {
@@ -89,6 +90,51 @@ static void CollectPairDependentBindings(Expression &expression, const unordered
 	ExpressionIterator::EnumerateChildren(expression, [&](Expression &child) {
 		CollectPairDependentBindings(child, left_bindings, right_bindings, left_references, right_references);
 	});
+}
+
+//! The referenced columns of either side whose domain groups can hold values that differ (0.0 and -0.0, 1 month
+//! and 30 days): referenced by the condition itself or as correlated columns of its subqueries
+static void CollectDifferingDomainColumns(const Expression &expression, const column_binding_set_t &left_references,
+                                          const column_binding_set_t &right_references,
+                                          vector<ColumnBinding> &columns) {
+	auto add = [&](const ColumnBinding &binding, const LogicalType &type) {
+		if (!left_references.count(binding) && !right_references.count(binding)) {
+			return;
+		}
+		if (type.GroupedValuesAreIdentical() || std::find(columns.begin(), columns.end(), binding) != columns.end()) {
+			return;
+		}
+		columns.push_back(binding);
+	};
+	if (expression.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		auto &colref = expression.Cast<BoundColumnRefExpression>();
+		if (colref.Depth() == 0) {
+			add(colref.Binding(), colref.GetReturnType());
+		}
+		return;
+	}
+	if (expression.GetExpressionClass() == ExpressionClass::BOUND_SUBQUERY) {
+		auto &subquery = expression.Cast<BoundSubqueryExpression>();
+		for (auto &column : subquery.GetBinder()->correlated_columns) {
+			if (column.depth == 1) {
+				add(column.binding, column.type);
+			}
+		}
+	}
+	ExpressionIterator::EnumerateChildren(expression, [&](const Expression &child) {
+		CollectDifferingDomainColumns(child, left_references, right_references, columns);
+	});
+}
+
+//! Whether every row of both sides reads its own values through the domains (SELECT DISTINCT over the referenced
+//! columns of a side, joined back on IS NOT DISTINCT FROM): each referenced column has a type whose groups hold one
+//! stored value, or the condition only compares it and no subquery of the condition reads it
+static bool PairDependentDomainsKeepValues(Binder &binder, const Expression &condition,
+                                           const column_binding_set_t &left_references,
+                                           const column_binding_set_t &right_references) {
+	vector<ColumnBinding> columns;
+	CollectDifferingDomainColumns(condition, left_references, right_references, columns);
+	return columns.empty() || ExpressionOnlyComparesColumns(binder.context, condition, columns);
 }
 
 static unique_ptr<LogicalOperator> AddRowIdentity(Binder &binder, unique_ptr<LogicalOperator> source) {
@@ -212,7 +258,10 @@ PairDependentJoinPlan PairDependentFullOuterJoinBuilder::Build() {
 	column_binding_set_t right_references;
 	CollectPairDependentBindings(*condition, left_table_bindings, right_table_bindings, left_references,
 	                             right_references);
-	auto preserve_row_identity = condition->IsVolatile();
+	// the condition is evaluated over the domains: a volatile one, and one that reads a value its group does not hold
+	// for every row, needs every row of both sides
+	auto preserve_row_identity = condition->IsVolatile() ||
+	                             !PairDependentDomainsKeepValues(binder, *condition, left_references, right_references);
 
 	auto left_side = PreparePairDependentJoinSide(binder, std::move(left), left_references, "__duckdb_full_l_",
 	                                              preserve_row_identity);
