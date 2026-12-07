@@ -77,6 +77,27 @@ void MarkJoinRowComparison::CompareEquality(const Vector &left, idx_t left_row, 
 	}
 }
 
+void MarkJoinRowComparison::CompareNotDistinct(const Vector &left, idx_t left_row, idx_t left_count,
+                                               const Vector &right, idx_t right_count, bool row_is_false[],
+                                               bool row_is_unknown[]) {
+	D_ASSERT(left.GetType() == right.GetType());
+	D_ASSERT(right_count <= STANDARD_VECTOR_SIZE);
+	Vector left_reference(left.GetType());
+	ConstantVector::Reference(left_reference, count_t(right_count), left, left_row, left_count);
+	Vector comparison(LogicalType::BOOLEAN, right_count);
+	VectorOperations::NotDistinctFrom(left_reference, right, comparison);
+
+	UnifiedVectorFormat comparison_format;
+	comparison.ToUnifiedFormat(comparison_format);
+	auto comparison_data = comparison_format.GetData<bool>();
+	for (idx_t right_row = 0; right_row < right_count; right_row++) {
+		if (!comparison_data[comparison_format.sel->get_index(right_row)]) {
+			row_is_false[right_row] = true;
+			row_is_unknown[right_row] = false;
+		}
+	}
+}
+
 void MarkJoinRowComparison::Compare(const Vector &left, const Vector &right, ExpressionType comparison_type,
                                     Vector &result) {
 	result.SetVectorType(VectorType::FLAT_VECTOR);

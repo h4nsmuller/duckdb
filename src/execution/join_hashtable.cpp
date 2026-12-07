@@ -883,9 +883,14 @@ static bool MarkJoinNullRows(const Vector &input, idx_t count, optional_ptr<bool
 	return has_null;
 }
 
-static bool MarkJoinKeysHaveNull(DataChunk &keys, optional_ptr<bool> rows_with_null = nullptr) {
+static bool MarkJoinKeysHaveNull(DataChunk &keys, const vector<bool> &null_values_are_equal,
+                                 optional_ptr<bool> rows_with_null = nullptr) {
 	bool has_null = false;
 	for (idx_t col_idx = 0; col_idx < keys.ColumnCount(); col_idx++) {
+		if (null_values_are_equal[col_idx]) {
+			// a null-safe column never makes the comparison unknown
+			continue;
+		}
 		if (keys.data[col_idx].GetType().IsNested()) {
 			Vector comparison(LogicalType::BOOLEAN, keys.size());
 			VectorOperations::Equals(keys.data[col_idx], keys.data[col_idx], comparison);
@@ -936,7 +941,8 @@ void JoinHashTable::Build(PartitionedTupleDataAppendState &append_state, DataChu
 	}
 	if (mark_join_info.uncorrelated_condition_rows) {
 		// Keep all rows: probe-side NULLs can be UNKNOWN against non-NULL rows in other external hash partitions.
-		mark_join_info.uncorrelated_has_null = mark_join_info.uncorrelated_has_null || MarkJoinKeysHaveNull(keys);
+		mark_join_info.uncorrelated_has_null =
+		    mark_join_info.uncorrelated_has_null || MarkJoinKeysHaveNull(keys, null_values_are_equal);
 		mark_join_info.uncorrelated_condition_rows->Append(keys);
 	}
 
@@ -2642,6 +2648,40 @@ static bool MarkJoinChunkHasUnknown(DataChunk &left, idx_t left_row, DataChunk &
 	return false;
 }
 
+//! MarkJoinChunkHasUnknown for a join with null-safe (correlation) columns
+static bool CorrelatedMarkJoinChunkHasUnknown(DataChunk &left, idx_t left_row, DataChunk &right,
+                                              const vector<bool> &null_values_are_equal) {
+	D_ASSERT(left.ColumnCount() == right.ColumnCount());
+	const auto left_count = left.size();
+	const auto right_count = right.size();
+	bool row_is_false[STANDARD_VECTOR_SIZE] = {false};
+	bool row_is_unknown[STANDARD_VECTOR_SIZE] = {false};
+	for (idx_t col_idx = 0; col_idx < left.ColumnCount(); col_idx++) {
+		if (!null_values_are_equal[col_idx]) {
+			MarkJoinRowComparison::CompareEquality(left.data[col_idx], left_row, left_count, right.data[col_idx],
+			                                       right_count, row_is_false, row_is_unknown);
+			continue;
+		}
+		// a build row that belongs to another outer row is decisively unequal
+		MarkJoinRowComparison::CompareNotDistinct(left.data[col_idx], left_row, left_count, right.data[col_idx],
+		                                          right_count, row_is_false, row_is_unknown);
+		bool all_false = true;
+		for (idx_t right_row = 0; right_row < right_count && all_false; right_row++) {
+			all_false = row_is_false[right_row];
+		}
+		if (all_false) {
+			// no build row of this chunk belongs to the probe's outer row
+			return false;
+		}
+	}
+	for (idx_t right_row = 0; right_row < right_count; right_row++) {
+		if (!row_is_false[right_row] && row_is_unknown[right_row]) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void JoinHashTable::ConstructMarkJoinResult(DataChunk &join_keys, DataChunk &probe_data, DataChunk &result,
                                             optional_ptr<const bool> found_match) {
 	// extract OUTPUT columns from probe_data
@@ -2701,7 +2741,8 @@ void JoinHashTable::ConstructMarkJoinResult(DataChunk &join_keys, DataChunk &pro
 		return;
 	}
 	bool requires_refinement[STANDARD_VECTOR_SIZE] = {false};
-	if (!mark_join_info.uncorrelated_has_null && !MarkJoinKeysHaveNull(join_keys, requires_refinement)) {
+	if (!mark_join_info.uncorrelated_has_null &&
+	    !MarkJoinKeysHaveNull(join_keys, null_values_are_equal, requires_refinement)) {
 		return;
 	}
 
@@ -2722,11 +2763,19 @@ void JoinHashTable::ConstructMarkJoinResult(DataChunk &join_keys, DataChunk &pro
 	mark_join_info.uncorrelated_condition_rows->InitializeScan(scan_state);
 	DataChunk rhs_chunk;
 	mark_join_info.uncorrelated_condition_rows->InitializeScanChunk(rhs_chunk);
+	bool has_null_safe_keys = false;
+	for (auto null_safe : null_values_are_equal) {
+		has_null_safe_keys = has_null_safe_keys || null_safe;
+	}
 	while (refinement_count > 0 && mark_join_info.uncorrelated_condition_rows->Scan(scan_state, rhs_chunk)) {
 		idx_t remaining_count = 0;
 		for (idx_t candidate_idx = 0; candidate_idx < refinement_count; candidate_idx++) {
 			auto probe_idx = refinement_sel.get_index(candidate_idx);
-			if (MarkJoinChunkHasUnknown(join_keys, probe_idx, rhs_chunk)) {
+			const bool has_unknown =
+			    has_null_safe_keys
+			        ? CorrelatedMarkJoinChunkHasUnknown(join_keys, probe_idx, rhs_chunk, null_values_are_equal)
+			        : MarkJoinChunkHasUnknown(join_keys, probe_idx, rhs_chunk);
+			if (has_unknown) {
 				mask.SetInvalid(probe_idx);
 			} else {
 				refinement_sel.set_index(remaining_count++, probe_idx);
