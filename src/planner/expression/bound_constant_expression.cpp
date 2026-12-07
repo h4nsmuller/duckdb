@@ -31,25 +31,81 @@ string BoundConstantExpression::ToString() const {
 	return value.ToSQLString();
 }
 
+//! The children of a nested value (STRUCT / UNION fields, LIST / MAP entries, ARRAY elements)
+static optional_ptr<const vector<Value>> NestedChildren(const Value &value) {
+	switch (value.type().InternalType()) {
+	case PhysicalType::STRUCT:
+		return &StructValue::GetChildren(value);
+	case PhysicalType::LIST:
+		return &ListValue::GetChildren(value);
+	case PhysicalType::ARRAY:
+		return &ArrayValue::GetChildren(value);
+	default:
+		return nullptr;
+	}
+}
+
 //! Two constants are the same expression if their values have the same representation. VARIANT values compare by
 //! meaning - 1::TINYINT and 1::INTEGER are equal - but as constants they are different: variant_typeof tells them
 //! apart, and they hash differently. Vectors compare a VARIANT as the STRUCT it is stored as. INTERVALs that are
 //! only not distinct after normalization (e.g. INTERVAL 1 MONTH vs INTERVAL 30 DAY) can have different effects in
 //! expressions - DATE '2008-05-17' + INTERVAL 1 MONTH is 2008-06-17, but + INTERVAL 30 DAY is 2008-06-16 - so
-//! they compare by their raw (months, days, micros) fields, not by normalized equality.
+//! they compare by their raw (months, days, micros) fields, not by normalized equality. FLOAT and DOUBLE values
+//! that are not distinct can differ as well - 0.0 and -0.0, NaNs of both signs: signbit tells them apart - so they
+//! compare by their bits. A nested value compares its children the same way.
 static bool SameRepresentation(const Value &left, const Value &right) {
-	if (left.type().id() == LogicalTypeId::INTERVAL) {
-		if (left.IsNull() || right.IsNull()) {
-			return left.IsNull() == right.IsNull();
+	auto &type = left.type();
+	auto has_raw_fields = [](const LogicalType &child_type) {
+		switch (child_type.id()) {
+		case LogicalTypeId::INTERVAL:
+		case LogicalTypeId::FLOAT:
+		case LogicalTypeId::DOUBLE:
+			return true;
+		default:
+			return false;
 		}
-		return left.GetValueUnsafe<interval_t>().SameFields(right.GetValueUnsafe<interval_t>());
+	};
+	if (!TypeVisitor::Contains(type, has_raw_fields)) {
+		if (!TypeVisitor::Contains(type, LogicalTypeId::VARIANT)) {
+			return !ValueOperations::DistinctFrom(left, right);
+		}
+		Vector left_vector(left, count_t(1));
+		Vector right_vector(right, count_t(1));
+		return VectorOperations::NotDistinctFrom(left_vector, right_vector, nullptr, 1, nullptr, nullptr) == 1;
 	}
-	if (!TypeVisitor::Contains(left.type(), LogicalTypeId::VARIANT)) {
+	if (left.IsNull() || right.IsNull()) {
+		return left.IsNull() == right.IsNull();
+	}
+	switch (type.id()) {
+	case LogicalTypeId::INTERVAL:
+		return left.GetValueUnsafe<interval_t>().SameFields(right.GetValueUnsafe<interval_t>());
+	case LogicalTypeId::FLOAT: {
+		auto left_value = left.GetValueUnsafe<float>();
+		auto right_value = right.GetValueUnsafe<float>();
+		return Load<uint32_t>(const_data_ptr_cast(&left_value)) == Load<uint32_t>(const_data_ptr_cast(&right_value));
+	}
+	case LogicalTypeId::DOUBLE: {
+		auto left_value = left.GetValueUnsafe<double>();
+		auto right_value = right.GetValueUnsafe<double>();
+		return Load<uint64_t>(const_data_ptr_cast(&left_value)) == Load<uint64_t>(const_data_ptr_cast(&right_value));
+	}
+	default:
+		break;
+	}
+	auto left_children = NestedChildren(left);
+	auto right_children = NestedChildren(right);
+	if (!left_children || !right_children) {
 		return !ValueOperations::DistinctFrom(left, right);
 	}
-	Vector left_vector(left, count_t(1));
-	Vector right_vector(right, count_t(1));
-	return VectorOperations::NotDistinctFrom(left_vector, right_vector, nullptr, 1, nullptr, nullptr) == 1;
+	if (left_children->size() != right_children->size()) {
+		return false;
+	}
+	for (idx_t i = 0; i < left_children->size(); i++) {
+		if (!SameRepresentation((*left_children)[i], (*right_children)[i])) {
+			return false;
+		}
+	}
+	return true;
 }
 
 bool BoundConstantExpression::Equals(const BaseExpression &other_p) const {
