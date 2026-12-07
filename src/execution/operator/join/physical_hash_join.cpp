@@ -647,7 +647,19 @@ unique_ptr<JoinHashTable> PhysicalHashJoin::InitializeHashTable(ClientContext &c
 	                             rhs_output_columns.col_idxs, residual_info ? residual_info->Copy() : nullptr,
 	                             predicate ? predicate.get() : nullptr, lhs_output_in_probe);
 
-	if (!delim_types.empty() && join_type == JoinType::MARK) {
+	// a correlated MARK join whose condition beside the correlated columns is <> on a TUPLE (row <> ANY, = ALL):
+	// the row comparison is three-valued per field, which neither the row matcher (it compares the TUPLE as a
+	// whole value) nor the per-group counts answer - the probe compares the rows of the group itself
+	bool correlated_tuple_inequality = false;
+	if (!delim_types.empty() && join_type == JoinType::MARK && delim_types.size() + 1 == conditions.size()) {
+		auto &condition = conditions.back();
+		correlated_tuple_inequality = condition.GetComparisonType() == ExpressionType::COMPARE_NOTEQUAL &&
+		                              condition.GetLHS().GetReturnType().id() == LogicalTypeId::TUPLE &&
+		                              condition.GetRHS().GetReturnType().id() == LogicalTypeId::TUPLE;
+	}
+	if (correlated_tuple_inequality) {
+		result->InitializeCorrelatedTupleInequalityMarkJoin();
+	} else if (!delim_types.empty() && join_type == JoinType::MARK) {
 		// correlated MARK join
 		if (delim_types.size() + 1 == conditions.size()) {
 			// the correlated MARK join has one more condition than the amount of correlated columns

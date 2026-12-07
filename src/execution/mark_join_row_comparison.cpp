@@ -77,6 +77,73 @@ void MarkJoinRowComparison::CompareEquality(const Vector &left, idx_t left_row, 
 	}
 }
 
+static void CompareRowEqualityPairwiseInternal(const Vector &left, const Vector &right, idx_t count,
+                                               const bool active[], bool row_is_false[], bool row_is_unknown[]) {
+	if (left.GetType().id() != LogicalTypeId::TUPLE) {
+		Vector comparison(LogicalType::BOOLEAN, count);
+		VectorOperations::Equals(left, right, comparison);
+
+		UnifiedVectorFormat comparison_format;
+		comparison.ToUnifiedFormat(comparison_format);
+		auto comparison_data = comparison_format.GetData<bool>();
+		for (idx_t row = 0; row < count; row++) {
+			if (!active[row] || row_is_false[row]) {
+				continue;
+			}
+			auto comparison_idx = comparison_format.sel->get_index(row);
+			if (!comparison_format.validity.RowIsValid(comparison_idx)) {
+				row_is_unknown[row] = true;
+			} else if (!comparison_data[comparison_idx]) {
+				row_is_false[row] = true;
+				row_is_unknown[row] = false;
+			}
+		}
+		return;
+	}
+
+	D_ASSERT(right.GetType().id() == LogicalTypeId::TUPLE);
+	UnifiedVectorFormat left_format;
+	UnifiedVectorFormat right_format;
+	left.ToUnifiedFormat(left_format);
+	right.ToUnifiedFormat(right_format);
+
+	bool child_active[STANDARD_VECTOR_SIZE] = {false};
+	for (idx_t row = 0; row < count; row++) {
+		if (!active[row] || row_is_false[row]) {
+			continue;
+		}
+		auto left_idx = left_format.sel->get_index(row);
+		auto right_idx = right_format.sel->get_index(row);
+		if (!left_format.validity.RowIsValid(left_idx) || !right_format.validity.RowIsValid(right_idx)) {
+			row_is_unknown[row] = true;
+		} else {
+			child_active[row] = true;
+		}
+	}
+
+	auto &left_children = StructVector::GetEntries(left);
+	auto &right_children = StructVector::GetEntries(right);
+	D_ASSERT(left_children.size() == right_children.size());
+	for (idx_t child_idx = 0; child_idx < left_children.size(); child_idx++) {
+		CompareRowEqualityPairwiseInternal(left_children[child_idx], right_children[child_idx], count, child_active,
+		                                   row_is_false, row_is_unknown);
+	}
+}
+
+void MarkJoinRowComparison::CompareEqualityPairwise(const Vector &left, const Vector &right, idx_t count,
+                                                    bool row_is_false[], bool row_is_unknown[]) {
+	D_ASSERT(left.GetType() == right.GetType());
+	D_ASSERT(count <= STANDARD_VECTOR_SIZE);
+	bool active[STANDARD_VECTOR_SIZE];
+	for (idx_t row = 0; row < count; row++) {
+		active[row] = !row_is_false[row];
+	}
+	CompareRowEqualityPairwiseInternal(left, right, count, active, row_is_false, row_is_unknown);
+	for (idx_t row = 0; row < count; row++) {
+		D_ASSERT(!row_is_false[row] || !row_is_unknown[row]);
+	}
+}
+
 void MarkJoinRowComparison::Compare(const Vector &left, const Vector &right, ExpressionType comparison_type,
                                     Vector &result) {
 	result.SetVectorType(VectorType::FLAT_VECTOR);

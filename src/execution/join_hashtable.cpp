@@ -232,6 +232,15 @@ bool JoinHashTable::HasUncorrelatedMarkJoin() const {
 	return mark_join_info.uncorrelated_condition_rows != nullptr;
 }
 
+void JoinHashTable::InitializeCorrelatedTupleInequalityMarkJoin() {
+	D_ASSERT(join_type == JoinType::MARK);
+	D_ASSERT(mark_join_info.correlated_types.empty() && !mark_join_info.uncorrelated_condition_rows);
+	D_ASSERT(non_equality_predicate_columns.size() == 1);
+	// every condition in front of the TUPLE one is an equality: a chain is the group of one outer row
+	D_ASSERT(equality_predicate_columns.size() + 1 == conditions.size());
+	mark_join_info.correlated_tuple_inequality = true;
+}
+
 void JoinHashTable::Merge(JoinHashTable &other) {
 	{
 		lock_guard<mutex> guard(data_lock);
@@ -1040,7 +1049,8 @@ idx_t JoinHashTable::PrepareKeys(DataChunk &keys, vector<TupleDataVectorFormat> 
 
 	for (idx_t col_idx = 0; col_idx < keys.ColumnCount(); col_idx++) {
 		// see internal issue 3717.
-		if (join_type == JoinType::MARK && !mark_join_info.correlated_types.empty()) {
+		if (join_type == JoinType::MARK &&
+		    (!mark_join_info.correlated_types.empty() || mark_join_info.correlated_tuple_inequality)) {
 			continue;
 		}
 		if (null_values_are_equal[col_idx]) {
@@ -2746,6 +2756,10 @@ void ScanStructure::NextMarkJoin(DataChunk &keys, DataChunk &probe_data, DataChu
 	// this method should only be called for a non-empty HT
 	D_ASSERT(ht.Count() > 0);
 
+	if (ht.mark_join_info.correlated_tuple_inequality) {
+		NextTupleInequalityMarkJoin(keys, probe_data, result);
+		return;
+	}
 	ScanKeyMatches(keys, probe_data);
 
 	if (ht.mark_join_info.correlated_types.empty()) {
@@ -2817,6 +2831,86 @@ void ScanStructure::NextMarkJoin(DataChunk &keys, DataChunk &probe_data, DataChu
 		}
 		FlatVector::SetSize(result_vector, count_t(probe_data.size()));
 	}
+	finished = true;
+}
+
+void ScanStructure::NextTupleInequalityMarkJoin(DataChunk &keys, DataChunk &probe_data, DataChunk &result) {
+	// the chain of a probe row holds the build rows of its outer row (the table is keyed by the correlated columns)
+	// each step compares the current build TUPLE with the probe TUPLE three-valued per field:
+	// a decisive inequality is a match (TRUE); a probe row that leaves its chain without one is NULL if a
+	// comparison was UNKNOWN and FALSE otherwise (also for an empty group)
+	const auto tuple_col = ht.non_equality_predicate_columns[0];
+	if (tuple_probe_rows.ColumnCount() == 0) {
+		vector<LogicalType> tuple_types {ht.condition_types[tuple_col]};
+		tuple_probe_rows.Initialize(Allocator::Get(ht.context), tuple_types);
+		tuple_build_rows.Initialize(Allocator::Get(ht.context), tuple_types);
+	}
+	auto &probe_rows = tuple_probe_rows;
+	auto &build_rows = tuple_build_rows;
+
+	bool found_unknown[STANDARD_VECTOR_SIZE] = {false};
+	bool row_is_false[STANDARD_VECTOR_SIZE];
+	bool row_is_unknown[STANDARD_VECTOR_SIZE];
+	while (this->count > 0) {
+		const auto active_count = this->count;
+		for (idx_t i = 0; i < active_count; i++) {
+			chain_match_sel_vector.set_index(i, this->sel_vector.get_index(i));
+		}
+
+		// the build TUPLE of the current pointers beside the probe TUPLE, row by row
+		build_rows.Reset();
+		build_rows.SetChildCardinality(active_count);
+		GatherResult(build_rows.data[0], chain_match_sel_vector, active_count, tuple_col);
+		FlatVector::SetSize(build_rows.data[0], count_t(active_count));
+		probe_rows.Reset();
+		probe_rows.SetChildCardinality(active_count);
+		probe_rows.data[0].Slice(keys.data[tuple_col], chain_match_sel_vector, active_count);
+		probe_rows.data[0].Flatten();
+
+		for (idx_t i = 0; i < active_count; i++) {
+			row_is_false[i] = false;
+			row_is_unknown[i] = false;
+		}
+		MarkJoinRowComparison::CompareEqualityPairwise(probe_rows.data[0], build_rows.data[0], active_count,
+		                                               row_is_false, row_is_unknown);
+
+		idx_t remaining_count = 0;
+		for (idx_t i = 0; i < active_count; i++) {
+			const auto probe_idx = chain_match_sel_vector.get_index(i);
+			if (row_is_false[i]) {
+				found_match[probe_idx] = true;
+			} else {
+				found_unknown[probe_idx] = found_unknown[probe_idx] || row_is_unknown[i];
+				chain_no_match_sel_vector.set_index(remaining_count++, probe_idx);
+			}
+		}
+		local_probe_matches += active_count - remaining_count;
+		// continue with the probe rows that have no decisive inequality yet
+		AdvancePointers(chain_no_match_sel_vector, remaining_count);
+	}
+	// the chunks hold no reference to the probe keys or the build rows between calls
+	probe_rows.Reset();
+	build_rows.Reset();
+
+	// extract OUTPUT columns from probe_data
+	const auto row_count = probe_data.size();
+	result.SetChildCardinality(row_count);
+	for (idx_t i = 0; i < ht.lhs_output_in_probe.size(); i++) {
+		idx_t probe_col_idx = ht.lhs_output_in_probe[i];
+		result.data[i].Reference(probe_data.data[probe_col_idx]);
+	}
+	auto &mark_vector = result.data.back();
+	mark_vector.SetVectorType(VectorType::FLAT_VECTOR);
+	auto bool_result = FlatVector::GetDataMutable<bool>(mark_vector);
+	auto &mask = FlatVector::ValidityMutable(mark_vector);
+	mask.SetAllValid(row_count);
+	for (idx_t i = 0; i < row_count; i++) {
+		bool_result[i] = found_match[i];
+		if (!bool_result[i] && found_unknown[i]) {
+			mask.SetInvalid(i);
+		}
+	}
+	FlatVector::SetSize(mark_vector, count_t(row_count));
 	finished = true;
 }
 

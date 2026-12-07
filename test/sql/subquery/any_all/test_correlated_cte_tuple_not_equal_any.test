@@ -1,0 +1,234 @@
+# name: test/sql/subquery/any_all/test_correlated_cte_tuple_not_equal_any.test
+# description: A TUPLE-valued <> ANY / = ALL over a CTE that depends on the outer row is three-valued per field, as the uncorrelated form
+# group: [any_all]
+
+statement ok
+CREATE TABLE og(id INTEGER, j INTEGER);
+
+statement ok
+INSERT INTO og VALUES (0, 0), (1, 1), (2, 2), (3, 3), (4, NULL);
+
+statement ok
+CREATE TABLE bt(g INTEGER, a INTEGER, b INTEGER);
+
+statement ok
+INSERT INTO bt VALUES (0, 1, 2), (0, 3, 4), (1, 1, NULL), (1, 7, 2), (2, 5, 6), (2, NULL, 6), (NULL, 1, 2);
+
+statement ok
+CREATE TABLE probes(k INTEGER, x INTEGER, y INTEGER);
+
+statement ok
+INSERT INTO probes VALUES (0, 1, 2), (1, 5, 6), (2, NULL, 6), (3, 1, NULL);
+
+# The uncorrelated statements of the outer rows 2 and 4: the answers the correlated form must give.
+query T
+SELECT list(row(p.x, p.y) <> ANY (SELECT a, b FROM bt WHERE g = 2) ORDER BY p.k) FROM probes p
+----
+[true, NULL, NULL, true]
+
+query T
+SELECT list(row(p.x, p.y) <> ANY (SELECT a, b FROM bt WHERE g IS NULL) ORDER BY p.k) FROM probes p
+----
+[false, true, true, NULL]
+
+# The smallest form: the outer row 1 on its own answers NULL, the outer row 2 true.
+query I
+SELECT row(1, 2) <> ANY (SELECT 1, NULL::INTEGER)
+----
+NULL
+
+query II
+SELECT o.j, (WITH t(a, b) AS MATERIALIZED (SELECT o.j, NULL::INTEGER) SELECT row(1, 2) <> ANY (SELECT a, b FROM t))
+FROM range(1, 3) o(j) ORDER BY 1
+----
+1	NULL
+2	true
+
+foreach external false true
+
+statement ok
+SET debug_force_external={external};
+
+query IT
+SELECT o.id, (WITH t AS MATERIALIZED (SELECT a, b FROM bt WHERE bt.g IS NOT DISTINCT FROM o.j)
+    SELECT list(row(p.x, p.y) <> ANY (SELECT a, b FROM t) ORDER BY p.k) FROM probes p)
+FROM og o ORDER BY 1
+----
+0	[true, true, true, true]
+1	[true, true, true, true]
+2	[true, NULL, NULL, true]
+3	[false, false, false, false]
+4	[false, true, true, NULL]
+
+query IT
+SELECT o.id, (WITH t AS MATERIALIZED (SELECT a, b FROM bt WHERE bt.g IS NOT DISTINCT FROM o.j)
+    SELECT list(row(p.x, p.y) = ALL (SELECT a, b FROM t) ORDER BY p.k) FROM probes p)
+FROM og o ORDER BY 1
+----
+0	[false, false, false, false]
+1	[false, false, false, false]
+2	[false, NULL, NULL, false]
+3	[true, true, true, true]
+4	[true, false, false, NULL]
+
+endloop
+
+statement ok
+SET debug_force_external=false;
+
+# The subquery returns one TUPLE column; the CTE is not materialized.
+query IT
+SELECT o.id, (WITH t AS (SELECT a, b FROM bt WHERE bt.g IS NOT DISTINCT FROM o.j)
+    SELECT list(row(p.x, p.y) <> ANY (SELECT (a, b) FROM t) ORDER BY p.k) FROM probes p)
+FROM og o ORDER BY 1
+----
+0	[true, true, true, true]
+1	[true, true, true, true]
+2	[true, NULL, NULL, true]
+3	[false, false, false, false]
+4	[false, true, true, NULL]
+
+# A recursive CTE.
+query IT
+SELECT o.id, (WITH RECURSIVE t(a, b) AS (SELECT a, b FROM bt WHERE bt.g IS NOT DISTINCT FROM o.j
+        UNION ALL SELECT a, b FROM t WHERE false)
+    SELECT list(row(p.x, p.y) <> ANY (SELECT a, b FROM t) ORDER BY p.k) FROM probes p)
+FROM og o ORDER BY 1
+----
+0	[true, true, true, true]
+1	[true, true, true, true]
+2	[true, NULL, NULL, true]
+3	[false, false, false, false]
+4	[false, true, true, NULL]
+
+# Two correlation columns.
+query IT
+SELECT o.id, (WITH t AS MATERIALIZED (SELECT a, b FROM bt
+        WHERE bt.g IS NOT DISTINCT FROM o.j AND bt.g IS NOT DISTINCT FROM o.id)
+    SELECT list(row(p.x, p.y) <> ANY (SELECT a, b FROM t) ORDER BY p.k) FROM probes p)
+FROM og o ORDER BY 1
+----
+0	[true, true, true, true]
+1	[true, true, true, true]
+2	[true, NULL, NULL, true]
+3	[false, false, false, false]
+4	[false, false, false, false]
+
+# As a filter: an unknown comparison keeps no row.
+query IT
+SELECT o.id, (WITH t AS MATERIALIZED (SELECT a, b FROM bt WHERE bt.g IS NOT DISTINCT FROM o.j)
+    SELECT list(p.k ORDER BY p.k) FROM probes p WHERE row(p.x, p.y) <> ANY (SELECT a, b FROM t))
+FROM og o ORDER BY 1
+----
+0	[0, 1, 2, 3]
+1	[0, 1, 2, 3]
+2	[0, 3]
+3	NULL
+4	[1, 2]
+
+# A TUPLE column on both sides, with a nested TUPLE field, TUPLEs that are NULL as a whole and an empty group.
+statement ok
+CREATE TABLE ogs(id INTEGER, j INTEGER);
+
+statement ok
+INSERT INTO ogs VALUES (0, 0), (1, 1), (2, 2), (3, 3), (4, NULL), (5, 5), (6, 6);
+
+statement ok
+CREATE TEMPORARY TABLE bts(g INTEGER, s TUPLE(INTEGER, TUPLE(INTEGER, VARCHAR)));
+
+statement ok
+INSERT INTO bts VALUES (0, row(1, row(1, 'a'))), (1, row(1, row(1, NULL))), (2, row(1, NULL)), (3, NULL),
+    (NULL, row(NULL, row(2, 'b'))), (5, row(1, row(1, 'a'))), (5, row(2, row(1, 'a')));
+
+statement ok
+CREATE TEMPORARY TABLE ps(k INTEGER, s TUPLE(INTEGER, TUPLE(INTEGER, VARCHAR)));
+
+statement ok
+INSERT INTO ps VALUES (0, row(1, row(1, 'a'))), (1, row(1, row(1, NULL))), (2, row(NULL, row(2, 'c'))), (3, NULL);
+
+# The uncorrelated statements of the outer rows 0, 1 and 2.
+query T
+SELECT list(p.s <> ANY (SELECT s FROM bts WHERE g = 0) ORDER BY p.k) FROM ps p
+----
+[false, NULL, true, NULL]
+
+query T
+SELECT list(p.s <> ANY (SELECT s FROM bts WHERE g = 1) ORDER BY p.k) FROM ps p
+----
+[NULL, NULL, true, NULL]
+
+query T
+SELECT list(p.s <> ANY (SELECT s FROM bts WHERE g = 2) ORDER BY p.k) FROM ps p
+----
+[NULL, NULL, NULL, NULL]
+
+query IT
+SELECT o.id, (WITH t AS MATERIALIZED (SELECT s FROM bts WHERE bts.g IS NOT DISTINCT FROM o.j)
+    SELECT list(p.s <> ANY (SELECT s FROM t) ORDER BY p.k) FROM ps p)
+FROM ogs o ORDER BY 1
+----
+0	[false, NULL, true, NULL]
+1	[NULL, NULL, true, NULL]
+2	[NULL, NULL, NULL, NULL]
+3	[NULL, NULL, NULL, NULL]
+4	[true, true, true, NULL]
+5	[true, true, true, NULL]
+6	[false, false, false, false]
+
+query IT
+SELECT o.id, (WITH t AS MATERIALIZED (SELECT s FROM bts WHERE bts.g IS NOT DISTINCT FROM o.j)
+    SELECT list(p.s = ALL (SELECT s FROM t) ORDER BY p.k) FROM ps p)
+FROM ogs o ORDER BY 1
+----
+0	[true, NULL, false, NULL]
+1	[NULL, NULL, false, NULL]
+2	[NULL, NULL, NULL, NULL]
+3	[NULL, NULL, NULL, NULL]
+4	[false, false, false, NULL]
+5	[false, false, false, NULL]
+6	[true, true, true, true]
+
+# Unchanged: an ordering comparison and = ANY over one TUPLE column compare the TUPLE as a whole value.
+query IT
+SELECT o.id, (WITH t AS MATERIALIZED (SELECT a, b FROM bt WHERE bt.g IS NOT DISTINCT FROM o.j)
+    SELECT list(row(p.x, p.y) < ANY (SELECT a, b FROM t) ORDER BY p.k) FROM probes p)
+FROM og o ORDER BY 1
+----
+0	[true, false, false, true]
+1	[true, true, false, true]
+2	[true, true, false, true]
+3	[false, false, false, false]
+4	[false, false, false, false]
+
+query IT
+SELECT o.id, (WITH t AS MATERIALIZED (SELECT s FROM bts WHERE bts.g IS NOT DISTINCT FROM o.j)
+    SELECT list(p.s = ANY (SELECT s FROM t) ORDER BY p.k) FROM ps p)
+FROM ogs o ORDER BY 1
+----
+0	[true, false, false, NULL]
+1	[false, true, false, NULL]
+2	[false, false, false, NULL]
+3	[NULL, NULL, NULL, NULL]
+4	[false, false, false, NULL]
+5	[true, false, false, NULL]
+6	[false, false, false, false]
+
+# Unchanged: one column.
+query IT
+SELECT o.id, (WITH t AS MATERIALIZED (SELECT a, b FROM bt WHERE bt.g IS NOT DISTINCT FROM o.j)
+    SELECT list(p.x <> ANY (SELECT a FROM t) ORDER BY p.k) FROM probes p)
+FROM og o ORDER BY 1
+----
+0	[true, true, NULL, true]
+1	[true, true, NULL, true]
+2	[true, NULL, NULL, true]
+3	[false, false, false, false]
+4	[false, true, NULL, false]
+
+# Unchanged: the directly correlated form is refused.
+statement error
+SELECT o.id, (SELECT list(row(p.x, p.y) <> ANY (SELECT a, b FROM bt WHERE bt.g IS NOT DISTINCT FROM o.j) ORDER BY p.k)
+    FROM probes p)
+FROM og o ORDER BY 1
+----
+not yet supported
