@@ -105,7 +105,7 @@ static unique_ptr<Expression> PlanExtremumRewrite(Binder &binder, BoundSubqueryE
 	// under that collation, so it is pushed here. BIT and VARIANT are the exception: min/max pushes its own
 	// collation for those, and doing it first makes that branch a no-op, after which the aggregate falls
 	// through to its binary-key implementation whose return type is BLOB.
-	if (child_type != compare_type && compare_type.IsNested()) {
+	if (child_type != compare_type && compare_type.IsNested() && compare_type.id() != LogicalTypeId::VARIANT) {
 		// The collation of a nested type is pushed field by field, by an expression that is typed by the compared
 		// type and cannot be applied to a column of another type. Where the compared type takes such a collation,
 		// the column is cast first, which also pairs the fields of a struct as the comparison does

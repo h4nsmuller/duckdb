@@ -69,6 +69,38 @@ SELECT {'k': 5::BIGINT, 'i': INTERVAL '1 month'} < ALL (SELECT v FROM narrow WHE
 ----
 true	false
 
+# a VARIANT compared value keeps the extremum over the uncast column: 9007199254740992 is not below both rows,
+# and 9007199254740993 is not above one of them
+statement ok
+CREATE TABLE big AS SELECT * FROM (VALUES (9007199254740992::BIGINT), (9007199254740993::BIGINT)) t(c)
+
+query IIIIII
+SELECT 9007199254740992::VARIANT < ALL (SELECT c FROM big), 9007199254740992::VARIANT <= ALL (SELECT c FROM big), 9007199254740992::VARIANT > ANY (SELECT c FROM big), 9007199254740992::VARIANT >= ANY (SELECT c FROM big), 9007199254740992::VARIANT = ANY (SELECT c FROM big), 9007199254740992::VARIANT <> ALL (SELECT c FROM big)
+----
+false	true	false	true	true	false
+
+query IIIIII
+SELECT 9007199254740993::VARIANT < ALL (SELECT c FROM big), 9007199254740993::VARIANT <= ALL (SELECT c FROM big), 9007199254740993::VARIANT > ANY (SELECT c FROM big), 9007199254740993::VARIANT >= ANY (SELECT c FROM big), 9007199254740993::VARIANT >= ALL (SELECT c FROM big), 9007199254740993::VARIANT < ANY (SELECT c FROM big)
+----
+false	false	true	true	true	false
+
+# the comparison operators, row by row
+query IIIIII
+SELECT bool_and(9007199254740992::VARIANT < c), bool_and(9007199254740992::VARIANT <= c), bool_or(9007199254740992::VARIANT > c), bool_or(9007199254740992::VARIANT >= c), bool_or(9007199254740992::VARIANT = c), bool_and(9007199254740992::VARIANT <> c) FROM big
+----
+false	true	false	true	true	false
+
+query IIIIII
+SELECT bool_and(9007199254740993::VARIANT < c), bool_and(9007199254740993::VARIANT <= c), bool_or(9007199254740993::VARIANT > c), bool_or(9007199254740993::VARIANT >= c), bool_and(9007199254740993::VARIANT >= c), bool_or(9007199254740993::VARIANT < c) FROM big
+----
+false	false	true	true	true	false
+
+# the VARIANT on the side of the subquery
+query IIII
+SELECT 9007199254740993 < ALL (SELECT c::VARIANT FROM big), 9007199254740993 >= ANY (SELECT c::VARIANT FROM big), 9007199254740992 <= ALL (SELECT c::VARIANT FROM big), 9007199254740992 > ANY (SELECT c::VARIANT FROM big)
+----
+false	true	true	false
+
 # the field names of the column are in another order than those of the compared type, which holds a field that
 # takes a collation: the column is cast by name, and the second row decides
 query II
