@@ -891,6 +891,75 @@ static bool ExpressionReferencesBinding(Expression &expr, const vector<ColumnBin
 	return found;
 }
 
+//! An operator between the delim join and its join with the domain, with the traced keys as the operator and as its
+//! child publish them
+struct KeyConsumer {
+	reference<LogicalOperator> op;
+	vector<ColumnBinding> published;
+	vector<ColumnBinding> child;
+};
+
+static vector<ColumnBinding> UnequalKeys(const vector<ColumnBinding> &keys, const vector<bool> &unequal) {
+	vector<ColumnBinding> result;
+	for (idx_t key_idx = 0; key_idx < keys.size(); key_idx++) {
+		if (unequal[key_idx]) {
+			result.push_back(keys[key_idx]);
+		}
+	}
+	return result;
+}
+
+//! Whether an operator below "op" that is not one of "inspected" reads one of the bindings
+static bool ReadsBindingsElsewhere(LogicalOperator &op, const vector<reference<const LogicalOperator>> &inspected,
+                                   const vector<ColumnBinding> &bindings) {
+	bool is_inspected = false;
+	for (auto &entry : inspected) {
+		is_inspected = is_inspected || &entry.get() == &op;
+	}
+	bool found = false;
+	if (!is_inspected) {
+		LogicalOperatorVisitor::EnumerateExpressions(
+		    op, [&](unique_ptr<Expression> *expr) { found = found || ExpressionReferencesBinding(**expr, bindings); });
+	}
+	if (found) {
+		return true;
+	}
+	for (auto &child : op.children) {
+		if (ReadsBindingsElsewhere(*child, inspected, bindings)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! Whether anything but the traced key pass-through reads a domain column that an inequality correlates. Folding the
+//! condition reads that column from the base side, which stands for the outer value under an equality only.
+static bool InequalityKeyHasOtherReader(LogicalOperator &root, const LogicalOperator &delim_op,
+                                        const LogicalOperator &target_op, const vector<KeyConsumer> &consumers,
+                                        const vector<ColumnBinding> &delim_keys, const vector<bool> &unequal) {
+	// the conditions of the delim join and of the target are the comparisons that are folded
+	vector<reference<const LogicalOperator>> inspected {delim_op, target_op};
+	auto all_keys = UnequalKeys(delim_keys, unequal);
+	for (auto &consumer : consumers) {
+		auto &op = consumer.op.get();
+		auto keys = UnequalKeys(consumer.child, unequal);
+		inspected.push_back(op);
+		all_keys.insert(all_keys.end(), keys.begin(), keys.end());
+		vector<ColumnBinding> outputs;
+		if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+			outputs = op.GetColumnBindings();
+		}
+		for (idx_t expr_idx = 0; expr_idx < op.expressions.size(); expr_idx++) {
+			const auto is_traced_key =
+			    expr_idx < outputs.size() && FindBindingIndex(consumer.published, outputs[expr_idx]).IsValid();
+			if (!is_traced_key && ExpressionReferencesBinding(*op.expressions[expr_idx], keys)) {
+				return true;
+			}
+		}
+	}
+	return ReadsBindingsElsewhere(root, inspected, all_keys);
+}
+
 static bool CoversAllBindings(const vector<ColumnBinding> &all_bindings,
                               const vector<ColumnBinding> &covered_bindings) {
 	if (all_bindings.size() != covered_bindings.size()) {
@@ -1504,12 +1573,15 @@ bool GeneratedDedupRefEliminator::RemoveInequalityJoinConditions(LogicalOperator
 		traced_bindings.emplace_back(colref.Binding());
 	}
 
+	auto delim_keys = traced_bindings;
+	vector<KeyConsumer> consumers;
 	reference<LogicalOperator> current_op = *delim_join.children[1];
 	while (&current_op.get() != &target_op) {
 		if (current_op.get().children.size() != 1) {
 			return false;
 		}
 
+		auto published = traced_bindings;
 		switch (current_op.get().type) {
 		case LogicalOperatorType::LOGICAL_PROJECTION:
 			if (!FindAndReplaceBindings(traced_bindings, current_op.get().expressions,
@@ -1522,9 +1594,11 @@ bool GeneratedDedupRefEliminator::RemoveInequalityJoinConditions(LogicalOperator
 		default:
 			return false;
 		}
+		consumers.push_back(KeyConsumer {current_op, std::move(published), traced_bindings});
 		current_op = *current_op.get().children[0];
 	}
 
+	vector<bool> unequal(delim_conditions.size(), false);
 	vector<JoinCondition> rewritten_conditions;
 	rewritten_conditions.reserve(delim_conditions.size());
 	for (auto &condition : delim_conditions) {
@@ -1589,6 +1663,7 @@ bool GeneratedDedupRefEliminator::RemoveInequalityJoinConditions(LogicalOperator
 					    JoinCondition(rewritten_conditions[cond_idx].LeftReference()->Copy(),
 					                  rewritten_conditions[cond_idx].RightReference()->Copy(), final_comparison);
 				}
+				unequal[cond_idx] = !IsEqualityComparison(original_join_comparison);
 				found = true;
 				break;
 			}
@@ -1596,7 +1671,8 @@ bool GeneratedDedupRefEliminator::RemoveInequalityJoinConditions(LogicalOperator
 		found_all = found_all && found;
 	}
 
-	if (!found_all) {
+	if (!found_all ||
+	    InequalityKeyHasOtherReader(rewrite_root, delim_join, target_op, consumers, delim_keys, unequal)) {
 		return false;
 	}
 	delim_join.conditions = std::move(rewritten_conditions);
@@ -1722,10 +1798,11 @@ bool GeneratedDedupRefEliminator::RewriteJoin(unique_ptr<LogicalOperator> &op, B
 	const auto floating_keys_unobserved =
 	    CanSubstituteFloatingKeys(*domain, conditions, *op, consumer_path) &&
 	    (action == GeneratedDomainAction::PRESERVE || CanEvaluateUnmatchedRows(*delim_join.children[1], true));
+	const auto domain_has_filters = !domain->filters.empty();
 	if (!replacement.Analyze(conditions, *domain, action, floating_keys_unobserved)) {
 		return false;
 	}
-	if (!domain_filter_indices.empty() && !replacement.all_equality) {
+	if (domain_has_filters && !replacement.all_equality) {
 		return false;
 	}
 	if (!replacement.all_equality &&
