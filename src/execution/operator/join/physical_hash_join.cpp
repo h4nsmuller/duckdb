@@ -640,6 +640,28 @@ void HashJoinGlobalSinkState::PublishLayoutIfFirst(HashJoinLocalSinkState &lstat
 	});
 }
 
+//! A row-equality MARK join whose build side depends on outer rows: the correlation columns are null-safe
+//! conditions next to two or more equality conditions, so there are no per-group counts
+static bool IsCorrelatedRowEqualityMarkJoin(JoinType join_type, const vector<LogicalType> &delim_types,
+                                            const vector<JoinCondition> &conditions) {
+	if (join_type != JoinType::MARK || delim_types.empty() || delim_types.size() + 1 == conditions.size()) {
+		return false;
+	}
+	idx_t equal_count = 0;
+	for (auto &condition : conditions) {
+		switch (condition.GetComparisonType()) {
+		case ExpressionType::COMPARE_EQUAL:
+			equal_count++;
+			break;
+		case ExpressionType::COMPARE_NOT_DISTINCT_FROM:
+			break;
+		default:
+			return false;
+		}
+	}
+	return equal_count >= 2;
+}
+
 unique_ptr<JoinHashTable> PhysicalHashJoin::InitializeHashTable(ClientContext &context,
                                                                 const idx_t initial_radix_bits) const {
 	auto result =
@@ -703,6 +725,10 @@ unique_ptr<JoinHashTable> PhysicalHashJoin::InitializeHashTable(ClientContext &c
 		if (all_equal) {
 			result->InitializeUncorrelatedMarkJoin();
 		}
+	}
+	if (IsCorrelatedRowEqualityMarkJoin(join_type, delim_types, conditions)) {
+		// the kept build keys answer the row comparison per outer row
+		result->InitializeUncorrelatedMarkJoin();
 	}
 	return result;
 }

@@ -1,0 +1,381 @@
+# name: test/sql/subquery/any_all/test_correlated_cte_multi_column_in.test
+# description: Multi-column [NOT] IN over a CTE that depends on the outer row is answered per outer row
+# group: [any_all]
+
+statement ok
+CREATE TABLE og(id INTEGER, j INTEGER);
+
+statement ok
+INSERT INTO og VALUES (0, 0), (1, 1), (2, 2), (3, 3), (4, NULL);
+
+statement ok
+CREATE TABLE o(id INTEGER, j INTEGER, p1 INTEGER, p2 INTEGER);
+
+statement ok
+INSERT INTO o VALUES (0, 0, 1, 2), (1, 0, 5, 6), (2, 1, 1, 2), (3, 1, 5, 6), (4, 2, 1, 2), (5, 2, NULL, 6),
+    (6, 3, 1, NULL), (7, 3, NULL, NULL), (8, NULL, 1, 2), (9, NULL, 5, 6);
+
+statement ok
+CREATE TABLE bt(g INTEGER, a INTEGER, b INTEGER);
+
+statement ok
+INSERT INTO bt VALUES (0, 1, 2), (0, 3, 4), (1, 1, NULL), (1, 7, 2), (2, 5, 6), (2, NULL, 6), (NULL, 1, 2);
+
+statement ok
+CREATE TABLE probes(k INTEGER, x INTEGER, y INTEGER);
+
+statement ok
+INSERT INTO probes VALUES (0, 1, 2), (1, 5, 6), (2, NULL, 6), (3, 1, NULL);
+
+# One outer row has a NULL build key: 1 <> 7 decides the comparison for every outer row.
+query II
+SELECT o.j, (WITH t(a, b) AS MATERIALIZED (SELECT 7, CASE WHEN o.j = 1 THEN NULL ELSE 3 END)
+    SELECT row(1, 0) NOT IN (SELECT a, b FROM t))
+FROM range(3) o(j) ORDER BY 1
+----
+0	true
+1	true
+2	true
+
+# The same over the working table of a correlated recursive CTE.
+query II
+SELECT o.j, (WITH RECURSIVE r(i, x, a, b) AS (
+        SELECT 0, 1, 7, CASE WHEN o.j = 1 THEN NULL ELSE 3 END
+        UNION ALL
+        SELECT r.i + 1, 7, 8, 0 FROM r WHERE r.i < 3 AND row(r.x, 0) NOT IN (SELECT n.a, n.b FROM r n))
+    SELECT count(*) FROM r)
+FROM range(3) o(j) ORDER BY 1
+----
+0	4
+1	4
+2	4
+
+query IT
+SELECT o.j, (WITH RECURSIVE r(i, x, a, b, hit) AS (
+        SELECT 0, 1, 7, CASE WHEN o.j = 1 THEN NULL ELSE 3 END, NULL::BOOLEAN
+        UNION ALL
+        SELECT r.i + 1, 7, 8, 0, row(r.x, 0) IN (SELECT n.a, n.b FROM r n) FROM r WHERE r.i < 3)
+    SELECT list(hit ORDER BY i) FROM r)
+FROM range(3) o(j) ORDER BY 1
+----
+0	[NULL, false, false, false]
+1	[NULL, false, false, false]
+2	[NULL, false, false, false]
+
+# Four probes against the build rows of each outer row: a NULL key of one outer row, a probe with a NULL key,
+# an outer row without build rows (id 3) and a NULL correlation key (id 4).
+query IT
+SELECT o.id, (WITH t AS MATERIALIZED (SELECT a, b FROM bt WHERE bt.g IS NOT DISTINCT FROM o.j)
+    SELECT list(row(p.x, p.y) IN (SELECT a, b FROM t) ORDER BY p.k) FROM probes p)
+FROM og o ORDER BY 1
+----
+0	[true, false, false, NULL]
+1	[NULL, false, NULL, NULL]
+2	[false, true, NULL, NULL]
+3	[false, false, false, false]
+4	[true, false, false, NULL]
+
+query IT
+SELECT o.id, (WITH t AS MATERIALIZED (SELECT a, b FROM bt WHERE bt.g IS NOT DISTINCT FROM o.j)
+    SELECT list(row(p.x, p.y) NOT IN (SELECT a, b FROM t) ORDER BY p.k) FROM probes p)
+FROM og o ORDER BY 1
+----
+0	[false, true, true, NULL]
+1	[NULL, true, NULL, NULL]
+2	[true, false, NULL, NULL]
+3	[true, true, true, true]
+4	[false, true, true, NULL]
+
+# The CTE without MATERIALIZED, inlined, and recursive.
+query IT
+SELECT o.id, (WITH t AS (SELECT a, b FROM bt WHERE bt.g IS NOT DISTINCT FROM o.j)
+    SELECT list(row(p.x, p.y) IN (SELECT a, b FROM t) ORDER BY p.k) FROM probes p)
+FROM og o ORDER BY 1
+----
+0	[true, false, false, NULL]
+1	[NULL, false, NULL, NULL]
+2	[false, true, NULL, NULL]
+3	[false, false, false, false]
+4	[true, false, false, NULL]
+
+query IT
+SELECT o.id, (WITH t AS NOT MATERIALIZED (SELECT a, b FROM bt WHERE bt.g IS NOT DISTINCT FROM o.j)
+    SELECT list(row(p.x, p.y) NOT IN (SELECT a, b FROM t) ORDER BY p.k) FROM probes p)
+FROM og o ORDER BY 1
+----
+0	[false, true, true, NULL]
+1	[NULL, true, NULL, NULL]
+2	[true, false, NULL, NULL]
+3	[true, true, true, true]
+4	[false, true, true, NULL]
+
+query IT
+SELECT o.id, (WITH RECURSIVE t(a, b) AS (SELECT a, b FROM bt WHERE bt.g IS NOT DISTINCT FROM o.j
+        UNION ALL SELECT a, b FROM t WHERE false)
+    SELECT list(row(p.x, p.y) IN (SELECT a, b FROM t) ORDER BY p.k) FROM probes p)
+FROM og o ORDER BY 1
+----
+0	[true, false, false, NULL]
+1	[NULL, false, NULL, NULL]
+2	[false, true, NULL, NULL]
+3	[false, false, false, false]
+4	[true, false, false, NULL]
+
+# Constant probes.
+query IT
+SELECT o.id, (WITH t AS MATERIALIZED (SELECT a, b FROM bt WHERE bt.g IS NOT DISTINCT FROM o.j)
+    SELECT [row(5, 6) IN (SELECT a, b FROM t), row(5, 6) NOT IN (SELECT a, b FROM t),
+            row(NULL, 6) IN (SELECT a, b FROM t), row(NULL, 6) NOT IN (SELECT a, b FROM t)])
+FROM og o ORDER BY 1
+----
+0	[false, true, false, true]
+1	[false, true, NULL, NULL]
+2	[true, false, NULL, NULL]
+3	[false, true, false, true]
+4	[false, true, false, true]
+
+# The probe is a row of the outer query; the predicate filters.
+query I
+SELECT o.id FROM o
+WHERE (WITH t AS MATERIALIZED (SELECT a, b FROM bt WHERE bt.g IS NOT DISTINCT FROM o.j)
+    SELECT count(*) FROM (SELECT 1) one WHERE row(o.p1, o.p2) NOT IN (SELECT a, b FROM t)) = 1
+ORDER BY 1
+----
+1
+3
+4
+6
+7
+9
+
+query I
+SELECT o.id FROM o
+WHERE (WITH t AS MATERIALIZED (SELECT a, b FROM bt WHERE bt.g IS NOT DISTINCT FROM o.j)
+    SELECT count(*) FROM (SELECT 1) one WHERE (row(o.p1, o.p2) IN (SELECT a, b FROM t)) IS NULL) = 1
+ORDER BY 1
+----
+2
+5
+
+query I
+SELECT o.id FROM o
+WHERE (WITH t AS MATERIALIZED (SELECT a, b FROM bt WHERE bt.g IS NOT DISTINCT FROM o.j)
+    SELECT count(*) FROM (SELECT 1) one WHERE row(o.p1, o.p2) IN (SELECT a, b FROM t)) = 1
+ORDER BY 1
+----
+0
+8
+
+# In a join condition.
+query I
+SELECT o.id FROM o
+WHERE (WITH t AS MATERIALIZED (SELECT a, b FROM bt WHERE bt.g IS NOT DISTINCT FROM o.j)
+    SELECT count(*) FROM (SELECT 1 AS x) pp JOIN (SELECT 2 AS y) qq
+        ON row(o.p1, o.p2) NOT IN (SELECT a, b FROM t)) = 1
+ORDER BY 1
+----
+1
+3
+4
+6
+7
+9
+
+# Through LATERAL and one subquery level deeper.
+query IT
+SELECT o.id, l.c
+FROM og o, LATERAL (WITH t AS MATERIALIZED (SELECT a, b FROM bt WHERE bt.g IS NOT DISTINCT FROM o.j)
+    SELECT list(row(p.x, p.y) NOT IN (SELECT a, b FROM t) ORDER BY p.k) FROM probes p) l(c)
+ORDER BY 1
+----
+0	[false, true, true, NULL]
+1	[NULL, true, NULL, NULL]
+2	[true, false, NULL, NULL]
+3	[true, true, true, true]
+4	[false, true, true, NULL]
+
+query IT
+SELECT o.id, (SELECT (WITH t AS MATERIALIZED (SELECT a, b FROM bt WHERE bt.g IS NOT DISTINCT FROM o.j)
+    SELECT list(row(p.x, p.y) IN (SELECT a, b FROM t) ORDER BY p.k) FROM probes p))
+FROM og o ORDER BY 1
+----
+0	[true, false, false, NULL]
+1	[NULL, false, NULL, NULL]
+2	[false, true, NULL, NULL]
+3	[false, false, false, false]
+4	[true, false, false, NULL]
+
+# Spelled with ANY and ALL.
+query IT
+SELECT o.id, (WITH t AS MATERIALIZED (SELECT a, b FROM bt WHERE bt.g IS NOT DISTINCT FROM o.j)
+    SELECT list(row(p.x, p.y) = ANY (SELECT a, b FROM t) ORDER BY p.k) FROM probes p)
+FROM og o ORDER BY 1
+----
+0	[true, false, false, NULL]
+1	[NULL, false, NULL, NULL]
+2	[false, true, NULL, NULL]
+3	[false, false, false, false]
+4	[true, false, false, NULL]
+
+query IT
+SELECT o.id, (WITH t AS MATERIALIZED (SELECT a, b FROM bt WHERE bt.g IS NOT DISTINCT FROM o.j)
+    SELECT list(row(p.x, p.y) <> ALL (SELECT a, b FROM t) ORDER BY p.k) FROM probes p)
+FROM og o ORDER BY 1
+----
+0	[false, true, true, NULL]
+1	[NULL, true, NULL, NULL]
+2	[true, false, NULL, NULL]
+3	[true, true, true, true]
+4	[false, true, true, NULL]
+
+# Three columns, VARCHAR and LIST keys.
+query IT
+SELECT o.id, (WITH t AS MATERIALIZED (SELECT a, b, a + b AS c FROM bt WHERE bt.g IS NOT DISTINCT FROM o.j)
+    SELECT list(row(p.x, p.y, p.x + p.y) IN (SELECT a, b, c FROM t) ORDER BY p.k) FROM probes p)
+FROM og o ORDER BY 1
+----
+0	[true, false, false, NULL]
+1	[NULL, false, NULL, NULL]
+2	[false, true, NULL, NULL]
+3	[false, false, false, false]
+4	[true, false, false, NULL]
+
+query IT
+SELECT o.id, (WITH t AS MATERIALIZED (SELECT 'v' || a AS a, 'v' || b AS b FROM bt WHERE bt.g IS NOT DISTINCT FROM o.j)
+    SELECT list(row('v' || p.x, 'v' || p.y) NOT IN (SELECT a, b FROM t) ORDER BY p.k) FROM probes p)
+FROM og o ORDER BY 1
+----
+0	[false, true, true, NULL]
+1	[NULL, true, NULL, NULL]
+2	[true, false, NULL, NULL]
+3	[true, true, true, true]
+4	[false, true, true, NULL]
+
+query IT
+SELECT o.id, (WITH t AS MATERIALIZED (SELECT CASE WHEN a IS NOT NULL THEN [a] END AS a,
+            CASE WHEN b IS NOT NULL THEN [b, b] END AS b FROM bt WHERE bt.g IS NOT DISTINCT FROM o.j)
+    SELECT list(row(CASE WHEN p.x IS NOT NULL THEN [p.x] END,
+                    CASE WHEN p.y IS NOT NULL THEN [p.y, p.y] END) IN (SELECT a, b FROM t) ORDER BY p.k) FROM probes p)
+FROM og o ORDER BY 1
+----
+0	[true, false, false, NULL]
+1	[NULL, false, NULL, NULL]
+2	[false, true, NULL, NULL]
+3	[false, false, false, false]
+4	[true, false, false, NULL]
+
+# Two correlation columns.
+query IT
+SELECT o.id, (WITH t AS MATERIALIZED (SELECT a, b FROM bt WHERE bt.g IS NOT DISTINCT FROM o.j AND o.id < 4)
+    SELECT list(row(p.x, p.y) IN (SELECT a, b FROM t) ORDER BY p.k) FROM probes p)
+FROM og o ORDER BY 1
+----
+0	[true, false, false, NULL]
+1	[NULL, false, NULL, NULL]
+2	[false, true, NULL, NULL]
+3	[false, false, false, false]
+4	[false, false, false, false]
+
+# One column over the same source and the uncorrelated form keep their answers.
+query IT
+SELECT o.id, (WITH t AS MATERIALIZED (SELECT a FROM bt WHERE bt.g IS NOT DISTINCT FROM o.j)
+    SELECT list(p.x NOT IN (SELECT a FROM t) ORDER BY p.k) FROM probes p)
+FROM og o ORDER BY 1
+----
+0	[false, true, NULL, false]
+1	[false, true, NULL, false]
+2	[NULL, false, NULL, NULL]
+3	[true, true, true, true]
+4	[false, true, NULL, false]
+
+query TT
+SELECT list(row(p.x, p.y) IN (SELECT a, b FROM bt) ORDER BY p.k),
+       list(row(p.x, p.y) NOT IN (SELECT a, b FROM bt WHERE g = 0) ORDER BY p.k)
+FROM probes p
+----
+[true, true, NULL, NULL]	[false, true, true, NULL]
+
+# The directly correlated form is not supported.
+statement error
+SELECT o.id FROM o WHERE row(o.p1, o.p2) IN (SELECT a, b FROM bt WHERE bt.g IS NOT DISTINCT FROM o.j)
+----
+Correlated IN/ANY/ALL with multiple columns not yet supported
+
+# 300 outer rows, 5400 build rows and 30 probes, compared with the row comparison written out.
+statement ok
+CREATE TABLE big AS
+SELECT i % 300 AS g, CASE WHEN i % 7 = 3 THEN NULL ELSE (i * 7) % 5 END AS a,
+       CASE WHEN i % 11 = 5 AND i % 300 < 100 THEN NULL ELSE (i * 3) % 4 END AS b
+FROM range(6000) r(i) WHERE i % 300 % 10 <> 9;
+
+statement ok
+CREATE TABLE bigo AS SELECT i AS g FROM range(300) r(i);
+
+statement ok
+CREATE TABLE bigp AS
+SELECT x * 5 + y AS k, CASE WHEN x = 5 THEN NULL ELSE x END AS x, CASE WHEN y = 4 THEN NULL ELSE y END AS y
+FROM range(6) r(x), range(5) s(y);
+
+statement ok
+CREATE TABLE byhand AS
+SELECT o.g, p.k,
+       CASE WHEN EXISTS (SELECT 1 FROM big b WHERE b.g = o.g AND b.a = p.x AND b.b = p.y) THEN true
+            WHEN EXISTS (SELECT 1 FROM big b WHERE b.g = o.g AND (b.a = p.x OR b.a IS NULL OR p.x IS NULL)
+                             AND (b.b = p.y OR b.b IS NULL OR p.y IS NULL)) THEN NULL
+            ELSE false END AS r
+FROM bigo o, bigp p;
+
+query II
+SELECT r, count(*) FROM byhand GROUP BY ALL ORDER BY 1
+----
+false	4944
+true	270
+NULL	3786
+
+query I
+SELECT count(*)
+FROM (SELECT o.g, (WITH t AS MATERIALIZED (SELECT a, b FROM big WHERE big.g = o.g)
+          SELECT list(row(p.x, p.y) IN (SELECT a, b FROM t) ORDER BY p.k) FROM bigp p) AS got
+      FROM bigo o) e
+JOIN (SELECT g, list(r ORDER BY k) AS want FROM byhand GROUP BY g) h USING (g)
+WHERE got IS DISTINCT FROM want
+----
+0
+
+query I
+SELECT count(*)
+FROM (SELECT o.g, (WITH t AS MATERIALIZED (SELECT a, b FROM big WHERE big.g = o.g)
+          SELECT list(row(p.x, p.y) NOT IN (SELECT a, b FROM t) ORDER BY p.k) FROM bigp p) AS got
+      FROM bigo o) e
+JOIN (SELECT g, list(NOT r ORDER BY k) AS want FROM byhand GROUP BY g) h USING (g)
+WHERE got IS DISTINCT FROM want
+----
+0
+
+# Through the external hash join.
+statement ok
+SET debug_force_external=true
+
+query I
+SELECT count(*)
+FROM (SELECT o.g, (WITH t AS MATERIALIZED (SELECT a, b FROM big WHERE big.g = o.g)
+          SELECT list(row(p.x, p.y) IN (SELECT a, b FROM t) ORDER BY p.k) FROM bigp p) AS got
+      FROM bigo o) e
+JOIN (SELECT g, list(r ORDER BY k) AS want FROM byhand GROUP BY g) h USING (g)
+WHERE got IS DISTINCT FROM want
+----
+0
+
+query IT
+SELECT o.id, (WITH t AS MATERIALIZED (SELECT a, b FROM bt WHERE bt.g IS NOT DISTINCT FROM o.j)
+    SELECT list(row(p.x, p.y) NOT IN (SELECT a, b FROM t) ORDER BY p.k) FROM probes p)
+FROM og o ORDER BY 1
+----
+0	[false, true, true, NULL]
+1	[NULL, true, NULL, NULL]
+2	[true, false, NULL, NULL]
+3	[true, true, true, true]
+4	[false, true, true, NULL]
+
+statement ok
+SET debug_force_external=false
