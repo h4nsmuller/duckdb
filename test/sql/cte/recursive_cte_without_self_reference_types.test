@@ -1,0 +1,424 @@
+# name: test/sql/cte/recursive_cte_without_self_reference_types.test
+# description: A UNION entry of WITH RECURSIVE that never reads itself has the types of the same entry under plain WITH
+# group: [cte]
+
+statement ok
+CREATE TABLE a(i INTEGER);
+
+statement ok
+INSERT INTO a VALUES (1), (2);
+
+statement ok
+CREATE TABLE b(d DECIMAL(5,2));
+
+statement ok
+INSERT INTO b VALUES (1.25), (2.25), (7.00);
+
+# the entry under plain WITH: the common type of both branches
+query RT
+WITH c(x) AS (SELECT i FROM a UNION ALL SELECT d FROM b) SELECT x, typeof(x) FROM c ORDER BY x
+----
+1.00	DECIMAL(12,2)
+1.25	DECIMAL(12,2)
+2.00	DECIMAL(12,2)
+2.25	DECIMAL(12,2)
+7.00	DECIMAL(12,2)
+
+# the same entry under WITH RECURSIVE: it never reads itself, so it is not a recursive CTE
+query RT
+WITH RECURSIVE c(x) AS (SELECT i FROM a UNION ALL SELECT d FROM b) SELECT x, typeof(x) FROM c ORDER BY x
+----
+1.00	DECIMAL(12,2)
+1.25	DECIMAL(12,2)
+2.00	DECIMAL(12,2)
+2.25	DECIMAL(12,2)
+7.00	DECIMAL(12,2)
+
+query I
+WITH c(x) AS (SELECT i FROM a UNION SELECT d FROM b) SELECT count(*) FROM c
+----
+5
+
+query I
+WITH RECURSIVE c(x) AS (SELECT i FROM a UNION SELECT d FROM b) SELECT count(*) FROM c
+----
+5
+
+query RT
+WITH RECURSIVE c(x) AS (SELECT i FROM a UNION ALL SELECT d FROM b) SELECT sum(x), typeof(sum(x)) FROM c
+----
+13.50	DECIMAL(38,2)
+
+query TTTTTT
+DESCRIBE WITH RECURSIVE c(x) AS (SELECT i FROM a UNION ALL SELECT d FROM b) SELECT x FROM c
+----
+x	DECIMAL(12,2)	YES	NULL	NULL	NULL
+
+# the wider type in the left branch: the values were never lost, the type is the common type
+query RT
+WITH RECURSIVE c(x) AS (SELECT d FROM b UNION ALL SELECT i FROM a) SELECT x, typeof(x) FROM c ORDER BY x
+----
+1.00	DECIMAL(12,2)
+1.25	DECIMAL(12,2)
+2.00	DECIMAL(12,2)
+2.25	DECIMAL(12,2)
+7.00	DECIMAL(12,2)
+
+# other type pairs
+query RT
+WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT 1.5::DOUBLE) SELECT x, typeof(x) FROM c ORDER BY x
+----
+1.0	DOUBLE
+1.5	DOUBLE
+
+query IT
+WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT 5000000000) SELECT x, typeof(x) FROM c ORDER BY x
+----
+1	BIGINT
+5000000000	BIGINT
+
+query TT
+WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT 'abc'::VARCHAR) SELECT x, typeof(x) FROM c ORDER BY x
+----
+1	VARCHAR
+abc	VARCHAR
+
+query TT
+WITH RECURSIVE c(x) AS (SELECT DATE '2020-01-01' UNION SELECT TIMESTAMP '2020-01-01 12:34:56')
+SELECT x, typeof(x) FROM c ORDER BY x
+----
+2020-01-01 00:00:00	TIMESTAMP
+2020-01-01 12:34:56	TIMESTAMP
+
+query TT
+WITH RECURSIVE c(x) AS (SELECT {'f': 1} UNION ALL SELECT {'f': 1.25}) SELECT x, typeof(x) FROM c ORDER BY x
+----
+{'f': 1.00}	STRUCT(f DECIMAL(12,2))
+{'f': 1.25}	STRUCT(f DECIMAL(12,2))
+
+query RT
+WITH RECURSIVE c(x) AS (SELECT 1.25::DECIMAL(5,2) UNION ALL SELECT 1.2345::DECIMAL(10,4))
+SELECT x, typeof(x) FROM c ORDER BY x
+----
+1.2345	DECIMAL(10,4)
+1.2500	DECIMAL(10,4)
+
+query IT
+WITH RECURSIVE c(x) AS (SELECT true UNION SELECT 2) SELECT x, typeof(x) FROM c ORDER BY x
+----
+1	INTEGER
+2	INTEGER
+
+# a NULL left branch
+query IT
+WITH RECURSIVE c(x) AS (SELECT NULL UNION ALL SELECT 1) SELECT x, typeof(x) FROM c ORDER BY x
+----
+1	INTEGER
+NULL	INTEGER
+
+query TT
+WITH RECURSIVE c(x) AS (SELECT NULL UNION ALL SELECT [1]) SELECT x, typeof(x) FROM c ORDER BY x
+----
+[1]	INTEGER[]
+NULL	INTEGER[]
+
+# the duplicates of a UNION are judged with the collation of the common type
+query IT
+WITH RECURSIVE c(x) AS (SELECT 'a' UNION SELECT 'A' COLLATE NOCASE) SELECT count(*), typeof(any_value(x)) FROM c
+----
+1	VARCHAR('NOCASE')
+
+query I
+WITH RECURSIVE c(x) AS (SELECT 'a' COLLATE NOCASE UNION SELECT 'A') SELECT count(*) FROM c
+----
+1
+
+# several columns
+query RTRT
+WITH RECURSIVE c(x, y) AS (SELECT i, i + 0.5 FROM a UNION ALL SELECT d, 3 FROM b)
+SELECT x, typeof(x), y, typeof(y) FROM c ORDER BY ALL
+----
+1.00	DECIMAL(12,2)	1.5	DECIMAL(12,1)
+1.25	DECIMAL(12,2)	3.0	DECIMAL(12,1)
+2.00	DECIMAL(12,2)	2.5	DECIMAL(12,1)
+2.25	DECIMAL(12,2)	3.0	DECIMAL(12,1)
+7.00	DECIMAL(12,2)	3.0	DECIMAL(12,1)
+
+# three and four branches: every UNION is typed as under plain WITH
+query RT
+WITH RECURSIVE c(x) AS (SELECT i FROM a UNION SELECT d FROM b UNION SELECT 0.125)
+SELECT x, typeof(x) FROM c ORDER BY x
+----
+0.125	DECIMAL(13,3)
+1.000	DECIMAL(13,3)
+1.250	DECIMAL(13,3)
+2.000	DECIMAL(13,3)
+2.250	DECIMAL(13,3)
+7.000	DECIMAL(13,3)
+
+query RT
+WITH c(x) AS (SELECT i FROM a UNION ALL SELECT d FROM b UNION ALL SELECT 0.125 UNION ALL SELECT 1e0)
+SELECT x, typeof(x) FROM c ORDER BY x
+----
+0.125	DOUBLE
+1.0	DOUBLE
+1.0	DOUBLE
+1.25	DOUBLE
+2.0	DOUBLE
+2.25	DOUBLE
+7.0	DOUBLE
+
+query RT
+WITH RECURSIVE c(x) AS (SELECT i FROM a UNION ALL SELECT d FROM b UNION ALL SELECT 0.125 UNION ALL SELECT 1e0)
+SELECT x, typeof(x) FROM c ORDER BY x
+----
+0.125	DOUBLE
+1.0	DOUBLE
+1.0	DOUBLE
+1.25	DOUBLE
+2.0	DOUBLE
+2.25	DOUBLE
+7.0	DOUBLE
+
+# an inner CTE of the same name in the right branch shadows the entry: no self reference
+query RT
+WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL (WITH c(y) AS (SELECT 1.5) SELECT y FROM c))
+SELECT x, typeof(x) FROM c ORDER BY x
+----
+1.0	DECIMAL(11,1)
+1.5	DECIMAL(11,1)
+
+query RT
+WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT (WITH c(y) AS (SELECT 1.5) SELECT y FROM c))
+SELECT x, typeof(x) FROM c ORDER BY x
+----
+1.0	DECIMAL(11,1)
+1.5	DECIMAL(11,1)
+
+# a subquery alias of the entry's name is no reference
+query RT
+WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x FROM (SELECT 2.5 AS x) c)
+SELECT x, typeof(x) FROM c ORDER BY x
+----
+1.0	DECIMAL(11,1)
+2.5	DECIMAL(11,1)
+
+# an inner CTE that reads the entry and is never read itself is never bound: no reference
+query RT
+WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL (WITH w AS (SELECT * FROM c) SELECT 1.5))
+SELECT x, typeof(x) FROM c ORDER BY x
+----
+1.0	DECIMAL(11,1)
+1.5	DECIMAL(11,1)
+
+# a table of the entry's name: the left branch reads the table, a qualified name in the right branch is no reference
+statement ok
+CREATE TABLE c(x DECIMAL(4,1));
+
+statement ok
+INSERT INTO c VALUES (2.5);
+
+query RT
+WITH RECURSIVE c(x) AS (SELECT x FROM c UNION ALL SELECT 1) SELECT x, typeof(x) FROM c ORDER BY x
+----
+1.0	DECIMAL(11,1)
+2.5	DECIMAL(11,1)
+
+query RT
+WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x FROM main.c) SELECT x, typeof(x) FROM c ORDER BY x
+----
+1.0	DECIMAL(11,1)
+2.5	DECIMAL(11,1)
+
+statement ok
+DROP TABLE c;
+
+# three branches, the collation arrives with the last one: the duplicates of the first two are judged under it
+query I
+WITH RECURSIVE c(x) AS (SELECT 'a' UNION SELECT 'A' UNION SELECT 'b' COLLATE NOCASE) SELECT count(*) FROM c
+----
+2
+
+# a recursive entry that reads such an entry starts from its type
+query IRT
+WITH RECURSIVE c(x) AS (SELECT i FROM a UNION ALL SELECT d FROM b),
+r(n, y) AS (SELECT 1, (SELECT max(x) FROM c) UNION ALL SELECT n + 1, y + 0.125 FROM r WHERE n < 3)
+SELECT n, y, typeof(y) FROM r ORDER BY n
+----
+1	7.00	DECIMAL(12,2)
+2	7.13	DECIMAL(12,2)
+3	7.26	DECIMAL(12,2)
+
+# beside a recursive entry, read by another entry, MATERIALIZED, nested
+query RT
+WITH RECURSIVE c(x) AS (SELECT i FROM a UNION ALL SELECT d FROM b),
+r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3)
+SELECT x, typeof(x) FROM c ORDER BY x
+----
+1.00	DECIMAL(12,2)
+1.25	DECIMAL(12,2)
+2.00	DECIMAL(12,2)
+2.25	DECIMAL(12,2)
+7.00	DECIMAL(12,2)
+
+query RT
+WITH RECURSIVE c(x) AS (SELECT i FROM a UNION ALL SELECT d FROM b), e(y) AS (SELECT x * 2 FROM c)
+SELECT y, typeof(y) FROM e ORDER BY y
+----
+2.00	DECIMAL(18,2)
+2.50	DECIMAL(18,2)
+4.00	DECIMAL(18,2)
+4.50	DECIMAL(18,2)
+14.00	DECIMAL(18,2)
+
+query RT
+WITH RECURSIVE c(x) AS MATERIALIZED (SELECT i FROM a UNION ALL SELECT d FROM b)
+SELECT c1.x, typeof(c1.x) FROM c c1 JOIN c c2 ON c1.x = c2.x ORDER BY ALL
+----
+1.00	DECIMAL(12,2)
+1.25	DECIMAL(12,2)
+2.00	DECIMAL(12,2)
+2.25	DECIMAL(12,2)
+7.00	DECIMAL(12,2)
+
+query RT
+WITH RECURSIVE o(y) AS (WITH RECURSIVE c(x) AS (SELECT i FROM a UNION ALL SELECT d FROM b) SELECT x FROM c)
+SELECT y, typeof(y) FROM o ORDER BY y
+----
+1.00	DECIMAL(12,2)
+1.25	DECIMAL(12,2)
+2.00	DECIMAL(12,2)
+2.25	DECIMAL(12,2)
+7.00	DECIMAL(12,2)
+
+# correlated
+query IR
+SELECT i, (WITH RECURSIVE c(x) AS (SELECT i UNION ALL SELECT d FROM b WHERE d > i) SELECT sum(x) FROM c)
+FROM a ORDER BY i
+----
+1	11.50
+2	11.25
+
+# a view, a recursive view, a table and a prepared statement
+statement ok
+CREATE VIEW v AS WITH RECURSIVE c(x) AS (SELECT i FROM a UNION ALL SELECT d FROM b) SELECT x FROM c;
+
+query RT
+SELECT sum(x), typeof(sum(x)) FROM v
+----
+13.50	DECIMAL(38,2)
+
+statement ok
+CREATE RECURSIVE VIEW rv(x) AS SELECT i FROM a UNION ALL SELECT d FROM b;
+
+query RT
+SELECT x, typeof(x) FROM rv ORDER BY x
+----
+1.00	DECIMAL(12,2)
+1.25	DECIMAL(12,2)
+2.00	DECIMAL(12,2)
+2.25	DECIMAL(12,2)
+7.00	DECIMAL(12,2)
+
+statement ok
+CREATE TABLE u AS WITH RECURSIVE c(x) AS (SELECT i FROM a UNION ALL SELECT d FROM b) SELECT x FROM c;
+
+query RT
+SELECT sum(x), typeof(sum(x)) FROM u
+----
+13.50	DECIMAL(38,2)
+
+statement ok
+PREPARE s AS WITH RECURSIVE c(x) AS (SELECT i FROM a UNION ALL SELECT d + $1 FROM b)
+SELECT x, typeof(x) FROM c ORDER BY x;
+
+query RT
+EXECUTE s(0.001)
+----
+1.000	DECIMAL(13,3)
+1.251	DECIMAL(13,3)
+2.000	DECIMAL(13,3)
+2.251	DECIMAL(13,3)
+7.001	DECIMAL(13,3)
+
+# a recursive CTE keeps the types of its non-recursive term: the recursive term is cast to them
+query IIT
+WITH RECURSIVE r(n, x) AS (SELECT 1, 1 UNION ALL SELECT n + 1, x + 0.5 FROM r WHERE n < 5)
+SELECT n, x, typeof(x) FROM r ORDER BY n
+----
+1	1	INTEGER
+2	2	INTEGER
+3	3	INTEGER
+4	4	INTEGER
+5	5	INTEGER
+
+# a reference inside a subquery or a nested CTE of the right branch is a self reference
+query IIT
+WITH RECURSIVE r(n, x) AS (SELECT 1, 1 UNION SELECT 2, 1.5 WHERE EXISTS (SELECT * FROM r))
+SELECT n, x, typeof(x) FROM r ORDER BY n
+----
+1	1	INTEGER
+2	2	INTEGER
+
+query IIT
+WITH RECURSIVE r(n, x) AS (
+	SELECT 1, 1 UNION SELECT n + 1, 1.5 FROM (WITH w AS (SELECT * FROM r) SELECT * FROM w) WHERE n < 3)
+SELECT n, x, typeof(x) FROM r ORDER BY n
+----
+1	1	INTEGER
+2	2	INTEGER
+3	2	INTEGER
+
+# an inner CTE of the same name shadows the entry only inside its own query: the outer reference recurses
+query IIT
+WITH RECURSIVE r(n, x) AS (
+	SELECT 1, 1 UNION SELECT n + 1, (WITH r(y) AS (SELECT 1.5) SELECT y FROM r) FROM r WHERE n < 3)
+SELECT n, x, typeof(x) FROM r ORDER BY n
+----
+1	1	INTEGER
+2	2	INTEGER
+3	2	INTEGER
+
+# USING KEY keeps the types of the left branch, with and without a reference
+query IITT
+WITH RECURSIVE c(k, x) USING KEY (k) AS (SELECT i, i FROM a UNION ALL SELECT d * 100, d FROM b)
+SELECT k, x, typeof(k), typeof(x) FROM c ORDER BY k
+----
+1	1	INTEGER	INTEGER
+2	2	INTEGER	INTEGER
+125	1	INTEGER	INTEGER
+225	2	INTEGER	INTEGER
+700	7	INTEGER	INTEGER
+
+query IITT
+WITH RECURSIVE c(k, x) USING KEY (k) AS (SELECT i, i FROM a UNION SELECT d * 100, d FROM b)
+SELECT k, x, typeof(k), typeof(x) FROM c ORDER BY k
+----
+1	1	INTEGER	INTEGER
+2	2	INTEGER	INTEGER
+125	1	INTEGER	INTEGER
+225	2	INTEGER	INTEGER
+700	7	INTEGER	INTEGER
+
+# other set operations under WITH RECURSIVE were plain set operations already
+query RT
+WITH RECURSIVE c(x) AS (SELECT i FROM a EXCEPT SELECT d FROM b) SELECT x, typeof(x) FROM c ORDER BY x
+----
+1.00	DECIMAL(12,2)
+2.00	DECIMAL(12,2)
+
+# unchanged under WITH RECURSIVE: two columns of one name, ORDER BY and LIMIT on the UNION
+statement error
+WITH RECURSIVE c AS (SELECT 1 AS x, 2 AS x UNION ALL SELECT 3, 4.5) SELECT * FROM c
+----
+has duplicate column name
+
+statement error
+WITH RECURSIVE c(x) AS (SELECT i FROM a UNION ALL SELECT d FROM b ORDER BY 1) SELECT x FROM c
+----
+ORDER BY in a recursive query is not allowed
+
+statement error
+WITH RECURSIVE c(x) AS (SELECT i FROM a UNION ALL SELECT d FROM b LIMIT 2) SELECT x FROM c
+----
+LIMIT or OFFSET in a recursive query is not allowed
