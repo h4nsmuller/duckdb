@@ -1,0 +1,215 @@
+# name: test/sql/subquery/scalar/correlated_inequality_outer_column.test
+# description: A correlated subquery reads its own outer value when the correlation compares that column by <> or IS DISTINCT FROM
+# group: [scalar]
+
+# o.w is compared with t.w by <>: the two are not equal, so every reader of o.w inside the subquery gets the outer
+# row's value, as in the LEFT JOIN written by hand
+
+statement ok
+CREATE TABLE o(id INTEGER, k INTEGER, w INTEGER, s VARCHAR);
+
+statement ok
+INSERT INTO o VALUES (1, 1, 10, 'a'), (2, 2, 20, 'b'), (3, 3, 30, 'c'), (4, 1, NULL, 'd'), (5, NULL, 10, 'e'), (6, 2, 27, 'b');
+
+statement ok
+CREATE TABLE t(k INTEGER, w INTEGER, s VARCHAR);
+
+statement ok
+INSERT INTO t VALUES (1, 15, 'a'), (2, 20, 'b'), (2, 27, 'x'), (NULL, 5, 'a'), (3, NULL, 'c');
+
+# the question as a LEFT JOIN written by hand
+query III
+SELECT o.id, t.w - o.w, o.w FROM o LEFT JOIN t ON t.k = o.k AND t.w <> o.w ORDER BY o.id
+----
+1	5	10
+2	7	20
+3	NULL	30
+4	NULL	NULL
+5	NULL	10
+6	-7	27
+
+# the select list reads the outer column that the correlation compares by <>
+query II
+SELECT id, (SELECT t.w - o.w FROM t WHERE t.k = o.k AND t.w <> o.w) FROM o ORDER BY id
+----
+1	5
+2	7
+3	NULL
+4	NULL
+5	NULL
+6	-7
+
+query II
+SELECT id, (SELECT o.w FROM t WHERE t.k = o.k AND t.w <> o.w) FROM o ORDER BY id
+----
+1	10
+2	20
+3	NULL
+4	NULL
+5	NULL
+6	27
+
+# the sides of the comparisons exchanged
+query II
+SELECT id, (SELECT o.w FROM t WHERE o.k = t.k AND o.w <> t.w) FROM o ORDER BY id
+----
+1	10
+2	20
+3	NULL
+4	NULL
+5	NULL
+6	27
+
+# inside an expression
+query II
+SELECT id, (SELECT CASE WHEN t.w > 16 THEN o.w ELSE -o.w END FROM t WHERE t.k = o.k AND t.w <> o.w) FROM o ORDER BY id
+----
+1	-10
+2	20
+3	NULL
+4	NULL
+5	NULL
+6	27
+
+# IS DISTINCT FROM: the outer NULL of id 4 is read as NULL
+query II
+SELECT id, (SELECT [t.w, o.w] FROM t WHERE t.k = o.k AND t.w IS DISTINCT FROM o.w) FROM o WHERE id <> 3 ORDER BY id
+----
+1	[15, 10]
+2	[27, 20]
+4	[15, NULL]
+5	NULL
+6	[20, 27]
+
+# two columns compared by <>
+query II
+SELECT id, (SELECT o.s || t.s FROM t WHERE t.k = o.k AND t.w <> o.w AND t.s <> o.s) FROM o ORDER BY id
+----
+1	NULL
+2	bx
+3	NULL
+4	NULL
+5	NULL
+6	NULL
+
+# a VARCHAR column
+query II
+SELECT id, (SELECT o.s FROM t WHERE t.k = o.k AND t.s <> o.s) FROM o ORDER BY id
+----
+1	NULL
+2	b
+3	NULL
+4	d
+5	NULL
+6	b
+
+# through a derived table: read by the select list above
+query II
+SELECT id, (SELECT d.ow FROM (SELECT t.w AS tw, o.w AS ow FROM t WHERE t.k = o.k AND t.w <> o.w) d) FROM o ORDER BY id
+----
+1	10
+2	20
+3	NULL
+4	NULL
+5	NULL
+6	27
+
+# through a derived table: read by a filter above
+query II
+SELECT id, (SELECT d.tw FROM (SELECT t.w AS tw, o.w AS ow FROM t WHERE t.k = o.k AND t.w <> o.w) d WHERE d.ow >= 15) FROM o ORDER BY id
+----
+1	NULL
+2	27
+3	NULL
+4	NULL
+5	NULL
+6	20
+
+# the same filter as a LEFT JOIN
+query II
+SELECT o.id, t.w FROM o LEFT JOIN t ON t.k = o.k AND t.w <> o.w AND o.w >= 15 ORDER BY o.id
+----
+1	NULL
+2	27
+3	NULL
+4	NULL
+5	NULL
+6	20
+
+# a join below the correlated filter
+query II
+SELECT id, (SELECT [u.w, o.w] FROM t JOIN t u ON u.k = t.k AND u.w = t.w WHERE t.k = o.k AND t.w <> o.w) FROM o ORDER BY id
+----
+1	[15, 10]
+2	[27, 20]
+3	NULL
+4	NULL
+5	NULL
+6	[20, 27]
+
+# EXISTS and NOT EXISTS: a filter above the derived table reads the outer column
+query I
+SELECT id FROM o WHERE EXISTS (SELECT 1 FROM (SELECT o.w AS ow FROM t WHERE t.k = o.k AND t.w IS DISTINCT FROM o.w) d WHERE d.ow IS NULL) ORDER BY id
+----
+4
+
+query I
+SELECT id FROM o WHERE NOT EXISTS (SELECT 1 FROM (SELECT o.w AS ow FROM t WHERE t.k = o.k AND t.w IS DISTINCT FROM o.w) d WHERE d.ow IS NULL) ORDER BY id
+----
+1
+2
+3
+5
+6
+
+query II
+SELECT id, EXISTS (SELECT 1 FROM (SELECT o.w AS ow FROM t WHERE t.k = o.k AND t.w IS DISTINCT FROM o.w) d WHERE d.ow IS NULL) FROM o ORDER BY id
+----
+1	false
+2	false
+3	false
+4	true
+5	false
+6	false
+
+# a second correlated level
+query II
+SELECT id, (SELECT (SELECT o.w + u.w FROM t u WHERE u.k = t.k AND u.w = t.w AND u.w <> o.w) FROM t WHERE t.k = o.k AND t.w <> o.w) FROM o ORDER BY id
+----
+1	25
+2	47
+3	NULL
+4	NULL
+5	NULL
+6	47
+
+# the select list reads only the inner column, or the outer column of the equality
+query II
+SELECT id, (SELECT t.w + o.k FROM t WHERE t.k = o.k AND t.w <> o.w) FROM o ORDER BY id
+----
+1	16
+2	29
+3	NULL
+4	NULL
+5	NULL
+6	22
+
+# other comparisons
+query II
+SELECT id, (SELECT t.w - o.w FROM t WHERE t.k = o.k AND t.w > o.w) FROM o WHERE id <> 2 ORDER BY id
+----
+1	5
+3	NULL
+4	NULL
+5	NULL
+6	NULL
+
+query II
+SELECT id, (SELECT t.w - o.w FROM t WHERE t.k = o.k AND t.w = o.w) FROM o ORDER BY id
+----
+1	NULL
+2	0
+3	NULL
+4	NULL
+5	NULL
+6	0
