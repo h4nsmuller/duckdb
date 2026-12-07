@@ -632,6 +632,8 @@ private:
 	unique_ptr<LogicalOperator> CreatePlan(BoundQueryNode &node);
 
 	void BuildUnionByNameInfo(BoundSetOperationNode &result);
+	//! Resolves the types, binds the modifiers and plans a set operation whose children are bound
+	BoundStatement BindSetOperation(SetOperationNode &statement, BoundSetOperationNode &result);
 
 	BoundStatement BindJoin(Binder &parent, TableRef &ref);
 	BoundStatement Bind(BaseTableRef &ref);

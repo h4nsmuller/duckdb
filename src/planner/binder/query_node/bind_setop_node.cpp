@@ -339,7 +339,10 @@ BoundStatement Binder::BindNode(SetOperationNode &statement) {
 		result.bound_children.push_back(std::move(child_node));
 		result.child_binders.push_back(std::move(child_binder));
 	}
+	return BindSetOperation(statement, result);
+}
 
+BoundStatement Binder::BindSetOperation(SetOperationNode &statement, BoundSetOperationNode &result) {
 	if (result.setop_type == SetOperationType::UNION_BY_NAME) {
 		// UNION BY NAME - merge the columns from all sides
 		BuildUnionByNameInfo(result);
