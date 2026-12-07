@@ -1,5 +1,6 @@
 #include "duckdb/planner/sql_export/bound_expression_sql_exporter_internal.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/common/value_operations/value_operations.hpp"
 #include "duckdb/planner/sql_export_helpers.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
@@ -19,6 +20,22 @@ struct WindowSQLFrame {
 
 static bool IsRangeOffset(WindowBoundary boundary) {
 	return boundary == WindowBoundary::EXPR_PRECEDING_RANGE || boundary == WindowBoundary::EXPR_FOLLOWING_RANGE;
+}
+
+//! Whether a RANGE frame endpoint is the ordering key. The arithmetic folded over a constant key yields a constant of
+//! the key's value, which need not be the key's representation (-0.0 - -0.0 is 0.0): two constants are compared as
+//! values, the question being what the key plus or minus the offset is, not which expression it is
+static bool IsOrderingKey(const Expression &endpoint, const Expression &key) {
+	if (Expression::Equals(endpoint, key)) {
+		return true;
+	}
+	if (endpoint.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+	    key.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return false;
+	}
+	auto &endpoint_value = endpoint.Cast<BoundConstantExpression>().GetValue();
+	auto &key_value = key.Cast<BoundConstantExpression>().GetValue();
+	return endpoint_value.type() == key_value.type() && !ValueOperations::DistinctFrom(endpoint_value, key_value);
 }
 
 //! The SQL offset of a RANGE frame endpoint: the live input the binder's endpoint arithmetic was derived from, or a
@@ -42,7 +59,7 @@ static optional_ptr<const Expression> RangeOffset(const BoundWindowExpression &e
 	// type of the key, so an offset exported in it binds the recorded call again. It is the type of the call's offset
 	// operand unless the call fitted the operand itself: decimal arithmetic casts it to its result type
 	auto &offset_type = origin->LogicalOffsetType();
-	if (offset_type.IsNumeric() && Expression::Equals(*endpoint, *order.expression)) {
+	if (offset_type.IsNumeric() && IsOrderingKey(*endpoint, *order.expression)) {
 		// the endpoint is the ordering key: the optimizer removed the arithmetic of a zero offset, or folded it over a
 		// constant key. Zero binds the call again and yields the key
 		constant = make_uniq<BoundConstantExpression>(Value::Numeric(offset_type, 0));

@@ -1,0 +1,204 @@
+# name: test/optimizer/constant_expression_identity.test
+# description: Two constants that are equal and stored differently are two expressions: nothing merges them
+# group: [optimizer]
+
+statement ok
+CREATE TABLE t (d DATE, i INTEGER, x DOUBLE);
+
+statement ok
+INSERT INTO t VALUES (DATE '2008-05-17', 1, 1.0), (DATE '2008-05-17', 2, -1.0);
+
+# the constants compare equal and print differently
+query IIIII
+SELECT '0.0'::DOUBLE = '-0.0'::DOUBLE, 'nan'::FLOAT = '-nan'::FLOAT, [INTERVAL 1 MONTH, INTERVAL 2 MONTH] = [INTERVAL 30 DAY, INTERVAL 60 DAY], {'a': '0.0'::DOUBLE} = {'a': '-0.0'::DOUBLE}, MAP {1: INTERVAL 1 MONTH} = MAP {1: INTERVAL 30 DAY}
+----
+true	true	true	true	true
+
+query TTTT
+SELECT ([INTERVAL 1 MONTH, INTERVAL 2 MONTH])::VARCHAR, ([INTERVAL 30 DAY, INTERVAL 60 DAY])::VARCHAR, ('0.0'::DOUBLE)::VARCHAR, ('-0.0'::DOUBLE)::VARCHAR
+----
+[1 month, 2 months]	[30 days, 60 days]	0.0	-0.0
+
+# each expression alone
+query IT
+SELECT i, d + ([INTERVAL 30 DAY, INTERVAL 60 DAY])[i] AS b FROM t ORDER BY i
+----
+1	2008-06-16 00:00:00
+2	2008-07-16 00:00:00
+
+query II
+SELECT i, signbit(x * '-0.0'::DOUBLE) AS b FROM t ORDER BY i
+----
+1	true
+2	false
+
+# a LIST of INTERVALs under a subscript, both in one select list
+query ITT
+SELECT i, d + ([INTERVAL 1 MONTH, INTERVAL 2 MONTH])[i] AS a, d + ([INTERVAL 30 DAY, INTERVAL 60 DAY])[i] AS b FROM t ORDER BY i
+----
+1	2008-06-17 00:00:00	2008-06-16 00:00:00
+2	2008-07-17 00:00:00	2008-07-16 00:00:00
+
+query ITT
+SELECT i, d + ([INTERVAL 30 DAY, INTERVAL 60 DAY])[i] AS b, d + ([INTERVAL 1 MONTH, INTERVAL 2 MONTH])[i] AS a FROM t ORDER BY i
+----
+1	2008-06-16 00:00:00	2008-06-17 00:00:00
+2	2008-07-16 00:00:00	2008-07-17 00:00:00
+
+# a MAP and an ARRAY of INTERVALs
+query ITTTT
+SELECT i, d + (MAP {1: INTERVAL 1 MONTH, 2: INTERVAL 2 MONTH})[i] AS a, d + (MAP {1: INTERVAL 30 DAY, 2: INTERVAL 60 DAY})[i] AS b, d + ([INTERVAL 1 MONTH, INTERVAL 2 MONTH]::INTERVAL[2])[i] AS c, d + ([INTERVAL 30 DAY, INTERVAL 60 DAY]::INTERVAL[2])[i] AS e FROM t ORDER BY i
+----
+1	2008-06-17 00:00:00	2008-06-16 00:00:00	2008-06-17 00:00:00	2008-06-16 00:00:00
+2	2008-07-17 00:00:00	2008-07-16 00:00:00	2008-07-17 00:00:00	2008-07-16 00:00:00
+
+# DOUBLE and FLOAT zeros of both signs
+query IIIII
+SELECT i, signbit(x * '0.0'::DOUBLE) AS a, signbit(x * '-0.0'::DOUBLE) AS b, signbit(x::FLOAT * '0.0'::FLOAT) AS c, signbit(x::FLOAT * '-0.0'::FLOAT) AS e FROM t ORDER BY i
+----
+1	false	true	false	true
+2	true	false	true	false
+
+# NaNs of both signs, and zeros and INTERVALs inside nested constants
+query TT
+SELECT (CASE WHEN i > 0 THEN 'nan'::DOUBLE END)::VARCHAR, (CASE WHEN i > 0 THEN '-nan'::DOUBLE END)::VARCHAR FROM t ORDER BY i
+----
+nan	-nan
+nan	-nan
+
+query TTTTTTTT
+SELECT (CASE WHEN i > 0 THEN {'a': '0.0'::DOUBLE} END)::VARCHAR, (CASE WHEN i > 0 THEN {'a': '-0.0'::DOUBLE} END)::VARCHAR, (CASE WHEN i > 0 THEN MAP {'0.0'::FLOAT: 1} END)::VARCHAR, (CASE WHEN i > 0 THEN MAP {'-0.0'::FLOAT: 1} END)::VARCHAR, (CASE WHEN i > 0 THEN union_value(u := '0.0'::DOUBLE) END)::VARCHAR, (CASE WHEN i > 0 THEN union_value(u := '-0.0'::DOUBLE) END)::VARCHAR, (CASE WHEN i > 0 THEN [[{'a': INTERVAL 1 MONTH}]] END)::VARCHAR, (CASE WHEN i > 0 THEN [[{'a': INTERVAL 30 DAY}]] END)::VARCHAR FROM t WHERE i = 1
+----
+{'a': 0.0}	{'a': -0.0}	{0.0=1}	{-0.0=1}	0.0	-0.0	[[{'a': 1 month}]]	[[{'a': 30 days}]]
+
+# an INTERVAL beside a VARIANT field
+query TT
+SELECT (CASE WHEN i > 0 THEN {'v': 1::TINYINT::VARIANT, 'k': INTERVAL 1 MONTH} END)::VARCHAR, (CASE WHEN i > 0 THEN {'v': 1::TINYINT::VARIANT, 'k': INTERVAL 30 DAY} END)::VARCHAR FROM t WHERE i = 1
+----
+{'v': 1, 'k': 1 month}	{'v': 1, 'k': 30 days}
+
+# aggregates, an aggregate filter, a window
+query TT
+SELECT max(d + ([INTERVAL 1 MONTH, INTERVAL 2 MONTH])[i]) AS a, max(d + ([INTERVAL 30 DAY, INTERVAL 60 DAY])[i]) AS b FROM t
+----
+2008-07-17 00:00:00	2008-07-16 00:00:00
+
+query II
+SELECT count(*) FILTER (WHERE signbit(x * '0.0'::DOUBLE)) AS a, count(*) FILTER (WHERE signbit(x * '-0.0'::DOUBLE) AND i = 1) AS b FROM t
+----
+1	1
+
+query ITT
+SELECT i, max(d + ([INTERVAL 1 MONTH, INTERVAL 2 MONTH])[i]) OVER () AS a, max(d + ([INTERVAL 30 DAY, INTERVAL 60 DAY])[i]) OVER () AS b FROM t ORDER BY i
+----
+1	2008-07-17 00:00:00	2008-07-16 00:00:00
+2	2008-07-17 00:00:00	2008-07-16 00:00:00
+
+# GROUP BY
+query III
+SELECT signbit(x * '0.0'::DOUBLE) AS a, signbit(x * '-0.0'::DOUBLE) AS b, count(*) FROM t GROUP BY ALL ORDER BY ALL
+----
+false	true	1
+true	false	1
+
+# comparisons of the two, CASE, IN
+query IIII
+SELECT i, signbit(x * '0.0'::DOUBLE) = signbit(x * '-0.0'::DOUBLE), (d + ([INTERVAL 1 MONTH, INTERVAL 2 MONTH])[i]) = (d + ([INTERVAL 30 DAY, INTERVAL 60 DAY])[i]), d + ([INTERVAL 1 MONTH, INTERVAL 2 MONTH])[i] IN (d + ([INTERVAL 30 DAY, INTERVAL 60 DAY])[i], d) FROM t ORDER BY i
+----
+1	false	false	false
+2	false	false	false
+
+query IT
+SELECT i, CASE WHEN signbit(x * '0.0'::DOUBLE) THEN 'p' WHEN signbit(x * '-0.0'::DOUBLE) THEN 'n' ELSE 'z' END FROM t ORDER BY i
+----
+1	n
+2	p
+
+query III
+SELECT i, signbit(x * '0.0'::DOUBLE) AND signbit(x * '-0.0'::DOUBLE), signbit(x * '0.0'::DOUBLE) OR signbit(x * '-0.0'::DOUBLE) FROM t ORDER BY i
+----
+1	false	true
+2	false	true
+
+# filters
+query I
+SELECT i FROM t WHERE d + ([INTERVAL 1 MONTH, INTERVAL 2 MONTH])[i] = DATE '2008-06-17' AND d + ([INTERVAL 30 DAY, INTERVAL 60 DAY])[i] = DATE '2008-06-17' ORDER BY i
+----
+
+query I
+SELECT i FROM t WHERE signbit(x * '0.0'::DOUBLE) OR signbit(x * '-0.0'::DOUBLE) ORDER BY i
+----
+1
+2
+
+# join conditions
+query II
+SELECT a.i, b.i FROM t a JOIN t b ON signbit(a.x * '0.0'::DOUBLE) = signbit(b.x * '0.0'::DOUBLE) AND signbit(a.x * '-0.0'::DOUBLE) = signbit(b.x * '0.0'::DOUBLE) ORDER BY ALL
+----
+
+# what is stored
+statement ok
+CREATE TABLE o AS SELECT i, d + ([INTERVAL 1 MONTH, INTERVAL 2 MONTH])[i] AS a, d + ([INTERVAL 30 DAY, INTERVAL 60 DAY])[i] AS b FROM t;
+
+query ITT
+SELECT * FROM o ORDER BY i
+----
+1	2008-06-17 00:00:00	2008-06-16 00:00:00
+2	2008-07-17 00:00:00	2008-07-16 00:00:00
+
+# constants of the same representation are one expression as before
+query ITTII
+SELECT i, d + ([INTERVAL 30 DAY, INTERVAL 60 DAY])[i] AS a, d + ([INTERVAL '0 months 30 days', INTERVAL 60 DAY])[i] AS b, signbit(x * '-0.0'::DOUBLE) AS c, signbit(x * (-('0.0'::DOUBLE))) AS e FROM t ORDER BY i
+----
+1	2008-06-16 00:00:00	2008-06-16 00:00:00	true	true
+2	2008-07-16 00:00:00	2008-07-16 00:00:00	false	false
+
+# constants whose own type is INTERVAL, TIMETZ or a VARCHAR with a collation: held apart before as well
+query TTTTTT
+SELECT (d + INTERVAL 1 MONTH)::VARCHAR, (d + INTERVAL 30 DAY)::VARCHAR, (CASE WHEN i > 0 THEN TIMETZ '12:00:00+00' END)::VARCHAR, (CASE WHEN i > 0 THEN TIMETZ '13:00:00+01' END)::VARCHAR, concat('a' COLLATE NOCASE, i), concat('A' COLLATE NOCASE, i) FROM t WHERE i = 1
+----
+2008-06-17 00:00:00	2008-06-16 00:00:00	12:00:00+00	13:00:00+01	a1	A1
+
+# parameters of a prepared statement
+statement ok
+PREPARE p AS SELECT i, signbit(x * $1), signbit(x * $2) FROM t ORDER BY i;
+
+query III
+EXECUTE p('0.0'::DOUBLE, '-0.0'::DOUBLE)
+----
+1	false	true
+2	true	false
+
+# the ORDER BY of a DISTINCT aggregate must be one of its arguments: a constant of another representation is not,
+# as it already is for INTERVAL '1 month' beside INTERVAL '30 days'
+statement error
+SELECT list(DISTINCT x * 0e0 ORDER BY x * -0e0) FROM t
+----
+<REGEX>:Binder Error:.*In a DISTINCT aggregate, ORDER BY expressions must appear in the argument list.*
+
+statement error
+SELECT string_agg(DISTINCT (d + INTERVAL '1 month')::VARCHAR ORDER BY (d + INTERVAL '30 days')::VARCHAR) FROM t
+----
+<REGEX>:Binder Error:.*In a DISTINCT aggregate, ORDER BY expressions must appear in the argument list.*
+
+query T
+SELECT string_agg(DISTINCT (x * 0e0)::VARCHAR ORDER BY (x * 0e0)::VARCHAR) FROM t
+----
+-0.0,0.0
+
+# a RANGE frame whose folded endpoint is the constant ordering key in another representation (-0.0 - -0.0 is 0.0)
+# is still rendered: the endpoint and the key are compared as values there
+statement ok
+EXPLAIN (SQL) SELECT sum(i) OVER (ORDER BY -0e0 RANGE BETWEEN -0e0 PRECEDING AND CURRENT ROW) FROM t
+
+statement ok
+EXPLAIN (SQL) SELECT sum(i) OVER (ORDER BY -0e0 RANGE BETWEEN CURRENT ROW AND 0e0 FOLLOWING) FROM t
+
+statement ok
+EXPLAIN (SQL) SELECT sum(i) OVER (ORDER BY '-0.0'::FLOAT RANGE BETWEEN '-0.0'::FLOAT PRECEDING AND '0.0'::FLOAT FOLLOWING) FROM t
+
+query II
+SELECT i, sum(i) OVER (ORDER BY -0e0 RANGE BETWEEN -0e0 PRECEDING AND 0e0 FOLLOWING) FROM t ORDER BY i
+----
+1	3
+2	3
