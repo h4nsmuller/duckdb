@@ -202,6 +202,9 @@ public:
 
 		// whether or not the given tuple has found a match
 		unsafe_unique_array<bool> found_match;
+		//! Probe and build TUPLE chunks of NextTupleInequalityMarkJoin, initialized by its first call
+		DataChunk tuple_probe_rows;
+		DataChunk tuple_build_rows;
 		JoinHashTable &ht;
 		bool finished;
 		bool is_null;
@@ -239,6 +242,8 @@ public:
 		void NextRightSemiOrAntiJoin(DataChunk &keys, DataChunk &probe_data);
 		void NextLeftJoin(DataChunk &keys, DataChunk &probe_data, DataChunk &result);
 		void NextMarkJoin(DataChunk &keys, DataChunk &probe_data, DataChunk &result);
+		//! Correlated MARK join on a TUPLE inequality: compares the rows of the probe row's group three-valued
+		void NextTupleInequalityMarkJoin(DataChunk &keys, DataChunk &probe_data, DataChunk &result);
 		void NextSingleJoin(DataChunk &keys, DataChunk &probe_data, DataChunk &result);
 		//! Next operator for left join when RHS keys are unique (single-pass, no state machine)
 		void NextUniqueLeftJoin(DataChunk &keys, DataChunk &probe_data, DataChunk &result);
@@ -392,6 +397,8 @@ public:
 	//! Enable selective NULL refinement for an uncorrelated multi-column MARK join
 	void InitializeUncorrelatedMarkJoin();
 	bool HasUncorrelatedMarkJoin() const;
+	//! Answer a correlated MARK join on a TUPLE inequality (row <> ANY) by the three-valued row comparison
+	void InitializeCorrelatedTupleInequalityMarkJoin();
 	//! Construct a MARK result, including selective UNKNOWN refinement when enabled
 	void ConstructMarkJoinResult(DataChunk &join_keys, DataChunk &probe_data, DataChunk &result,
 	                             optional_ptr<const bool> found_match = nullptr);
@@ -534,6 +541,8 @@ public:
 		bool uncorrelated_has_null = false;
 		//! All RHS condition rows, used only for uncorrelated row equality NULL refinement
 		unique_ptr<ColumnDataCollection> uncorrelated_condition_rows;
+		//! Whether this is a correlated MARK join whose last condition is <> on a TUPLE
+		bool correlated_tuple_inequality = false;
 	} mark_join_info;
 
 private:
