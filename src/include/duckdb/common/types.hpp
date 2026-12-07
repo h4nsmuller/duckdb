@@ -516,6 +516,11 @@ struct LogicalType {
 	//! INTERVAL (1 month and 30 days), a VARCHAR with a collation, VARIANT (an integer stored at two widths), nor
 	//! for a nested type over one of them. Types this is not known for count as such, too.
 	DUCKDB_API bool EqualValuesAreIdentical() const;
+	//! Whether two values of this type that a GROUP BY or a join on the stored column puts together are the same
+	//! stored value. Unlike EqualValuesAreIdentical, which is about the "=" the binder builds (with its collation
+	//! push), this is about the stored value an operator hashes and compares: identity for every physical type
+	//! except FLOAT / DOUBLE (0.0 and -0.0, NaNs of both signs) and INTERVAL (1 month and 30 days).
+	DUCKDB_API bool GroupedValuesAreIdentical() const;
 
 private:
 	//! Takes over a reference to "type_info"

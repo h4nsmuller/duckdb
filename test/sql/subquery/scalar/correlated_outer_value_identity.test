@@ -1,0 +1,398 @@
+# name: test/sql/subquery/scalar/correlated_outer_value_identity.test
+# description: A correlated subquery reads the outer row's own value where outer values compare equal and are stored differently
+# group: [scalar]
+
+# 0.0 and -0.0, nan and -nan, 1 month and 30 days are equal and not identical: every outer row reads its own value,
+# with and without the optimizer
+
+statement ok
+CREATE TABLE zo(id INTEGER, k DOUBLE, j INTEGER);
+
+statement ok
+INSERT INTO zo VALUES (1, '0.0', 1), (2, 5, 1), (3, '-0.0', 1), (4, NULL, 1);
+
+statement ok
+CREATE TABLE zi(k DOUBLE, j INTEGER);
+
+statement ok
+INSERT INTO zi VALUES ('0.0', 1), (5, 1);
+
+statement ok
+CREATE TABLE fo(id INTEGER, k FLOAT);
+
+statement ok
+INSERT INTO fo VALUES (1, '0.0'), (2, 5), (3, '-0.0');
+
+statement ok
+CREATE TABLE no(id INTEGER, k DOUBLE);
+
+statement ok
+INSERT INTO no VALUES (1, 'nan'), (2, 5), (3, -('nan'::DOUBLE));
+
+statement ok
+CREATE TABLE io(id INTEGER, k INTERVAL);
+
+statement ok
+INSERT INTO io VALUES (1, INTERVAL '30 days'), (2, INTERVAL '5 days'), (3, INTERVAL '1 month'), (4, INTERVAL '720 hours');
+
+statement ok
+CREATE TABLE ii(k INTERVAL);
+
+statement ok
+INSERT INTO ii VALUES (INTERVAL '30 days'), (INTERVAL '5 days');
+
+statement ok
+CREATE TABLE so(id INTEGER, k STRUCT(d DOUBLE, i INTEGER), a DOUBLE[2], l DOUBLE[], m MAP(INTEGER, DOUBLE), u UNION(d DOUBLE, s VARCHAR));
+
+statement ok
+INSERT INTO so VALUES
+	(1, {'d': '0.0'::DOUBLE, 'i': 1}, ['0.0'::DOUBLE, 1], ['0.0'::DOUBLE], MAP {1: '0.0'::DOUBLE}, union_value(d := '0.0'::DOUBLE)),
+	(2, {'d': 5, 'i': 1}, [5, 1], [5], MAP {1: 5}, union_value(d := 5::DOUBLE)),
+	(3, {'d': '-0.0'::DOUBLE, 'i': 1}, ['-0.0'::DOUBLE, 1], ['-0.0'::DOUBLE], MAP {1: '-0.0'::DOUBLE}, union_value(d := '-0.0'::DOUBLE));
+
+statement ok
+CREATE TABLE one(j INTEGER);
+
+statement ok
+INSERT INTO one VALUES (1);
+
+foreach optimizer enable_optimizer disable_optimizer
+
+statement ok
+PRAGMA {optimizer}
+
+# the plain form
+query ITT
+SELECT id, signbit(k), k::VARCHAR FROM zo ORDER BY id
+----
+1	false	0.0
+2	false	5.0
+3	true	-0.0
+4	NULL	NULL
+
+query ITT
+SELECT id, (SELECT signbit(o.k)), (SELECT o.k::VARCHAR) FROM zo o ORDER BY id
+----
+1	false	0.0
+2	false	5.0
+3	true	-0.0
+4	NULL	NULL
+
+query IT
+SELECT id, (SELECT signbit(o.k) FROM zi i WHERE i.k = o.k AND i.j = o.j) FROM zo o ORDER BY id
+----
+1	false
+2	false
+3	true
+4	NULL
+
+# in WHERE: the row sets
+query I
+SELECT id FROM zo o WHERE (SELECT signbit(o.k)) ORDER BY id
+----
+3
+
+query I
+SELECT id FROM zo o WHERE EXISTS (SELECT 1 FROM zi i WHERE i.k = o.k AND signbit(o.k)) ORDER BY id
+----
+3
+
+query I
+SELECT id FROM zo o WHERE NOT EXISTS (SELECT 1 FROM zi i WHERE i.k = o.k AND signbit(o.k)) ORDER BY id
+----
+1
+2
+4
+
+query IT
+SELECT id, id IN (SELECT x.id FROM zo x WHERE x.k::VARCHAR = o.k::VARCHAR) FROM zo o ORDER BY id
+----
+1	true
+2	true
+3	true
+4	false
+
+query I
+SELECT id FROM zo o WHERE id NOT IN (SELECT x.id FROM zo x WHERE x.k::VARCHAR = o.k::VARCHAR) ORDER BY id
+----
+4
+
+query IT
+SELECT id, k::VARCHAR = ANY (SELECT o.k::VARCHAR) FROM zo o ORDER BY id
+----
+1	true
+2	true
+3	true
+4	NULL
+
+query IT
+SELECT id, id <= ALL (SELECT x.id FROM zo x WHERE x.k::VARCHAR = o.k::VARCHAR) FROM zo o ORDER BY id
+----
+1	true
+2	true
+3	true
+4	true
+
+# lateral joins
+query IT
+SELECT id, l.s FROM zo o, LATERAL (SELECT signbit(o.k) AS s) l ORDER BY id
+----
+1	false
+2	false
+3	true
+4	NULL
+
+query IT
+SELECT id, l.s FROM zo o LEFT JOIN LATERAL (SELECT signbit(o.k) AS s FROM zi i WHERE i.k = o.k) l ON true ORDER BY id
+----
+1	false
+2	false
+3	true
+4	NULL
+
+query IT
+SELECT id, signbit(u.v) FROM zo o, UNNEST([o.k]) u(v) ORDER BY id
+----
+1	false
+2	false
+3	true
+4	NULL
+
+# a subquery in a join condition: the plain form first
+query II
+SELECT o.id, i.j FROM zo o FULL OUTER JOIN one i ON (signbit(o.k) AND i.j = 1) ORDER BY ALL
+----
+1	NULL
+2	NULL
+3	1
+4	NULL
+
+query II
+SELECT o.id, i.j FROM zo o FULL OUTER JOIN one i ON (SELECT signbit(o.k) AND i.j = 1) ORDER BY ALL
+----
+1	NULL
+2	NULL
+3	1
+4	NULL
+
+query II
+SELECT o.id, i.j FROM one i FULL OUTER JOIN zo o ON (SELECT signbit(o.k) AND i.j = 1) ORDER BY ALL
+----
+1	NULL
+2	NULL
+3	1
+4	NULL
+
+query II
+SELECT o.id, i.j FROM zo o FULL OUTER JOIN one i ON signbit(o.k) AND (SELECT i.j = o.j) ORDER BY ALL
+----
+1	NULL
+2	NULL
+3	1
+4	NULL
+
+query II
+SELECT o.id, i.j FROM zo o FULL OUTER JOIN one i ON EXISTS (SELECT 1 WHERE signbit(o.k) AND i.j = 1) ORDER BY ALL
+----
+1	NULL
+2	NULL
+3	1
+4	NULL
+
+query II
+SELECT o.id, i.j FROM zo o FULL OUTER JOIN one i ON signbit(o.k) IN (SELECT i.j = 1) ORDER BY ALL
+----
+1	NULL
+2	NULL
+3	1
+4	NULL
+
+query II
+SELECT o.id, i.j FROM zo o FULL OUTER JOIN one i ON (SELECT o.k = 0 AND i.j = 1) ORDER BY ALL
+----
+1	1
+2	NULL
+3	1
+4	NULL
+
+query II
+SELECT o.id, i.j FROM zo o LEFT JOIN one i ON (SELECT signbit(o.k) AND i.j = 1) ORDER BY ALL
+----
+1	NULL
+2	NULL
+3	1
+4	NULL
+
+query II
+SELECT o.id, i.j FROM one i RIGHT JOIN zo o ON EXISTS (SELECT 1 WHERE signbit(o.k) AND i.j = 1) ORDER BY ALL
+----
+1	NULL
+2	NULL
+3	1
+4	NULL
+
+query II
+SELECT o.id, i.j FROM zo o JOIN one i ON (SELECT signbit(o.k) AND i.j = 1) ORDER BY ALL
+----
+3	1
+
+query I
+SELECT o.id FROM zo o SEMI JOIN one i ON (SELECT signbit(o.k) AND i.j = 1) ORDER BY ALL
+----
+3
+
+query I
+SELECT o.id FROM zo o ANTI JOIN one i ON (SELECT signbit(o.k) AND i.j = 1) ORDER BY ALL
+----
+1
+2
+4
+
+# aggregates, windows, nested subqueries, set operations, CTEs, table functions
+query IT
+SELECT id, (SELECT bool_or(signbit(o.k) AND i.j = 1) FROM zi i WHERE i.k = o.k) FROM zo o ORDER BY id
+----
+1	false
+2	false
+3	true
+4	NULL
+
+query IT
+SELECT id, (SELECT first_value(signbit(o.k)) OVER () FROM zi i WHERE i.k = o.k LIMIT 1) FROM zo o ORDER BY id
+----
+1	false
+2	false
+3	true
+4	NULL
+
+query ITT
+SELECT id, (SELECT (SELECT signbit(o.k))), (SELECT (SELECT signbit(o.k) FROM zi i2 WHERE i2.k = i.k) FROM zi i WHERE i.k = o.k) FROM zo o ORDER BY id
+----
+1	false	false
+2	false	false
+3	true	true
+4	NULL	NULL
+
+query ITTT
+SELECT id,
+	(SELECT signbit(o.k) UNION ALL SELECT true WHERE false),
+	(WITH c AS MATERIALIZED (SELECT signbit(o.k) AS s) SELECT s FROM c),
+	(WITH RECURSIVE r(n, s) AS (SELECT 1, signbit(o.k) UNION ALL SELECT n + 1, s FROM r WHERE n < 2) SELECT bool_or(s) FROM r)
+FROM zo o ORDER BY id
+----
+1	false	false	false
+2	false	false	false
+3	true	true	true
+4	NULL	NULL	NULL
+
+query ITT
+SELECT id, (SELECT signbit(u.v) FROM UNNEST([o.k]) u(v)), (SELECT signbit(o.k) FROM range(1)) FROM zo o ORDER BY id
+----
+1	false	false
+2	false	false
+3	true	true
+4	NULL	NULL
+
+query ITI
+SELECT (SELECT o.k::VARCHAR) AS s, (SELECT signbit(o.k)), count(*) FROM zo o GROUP BY ALL ORDER BY s
+----
+-0.0	true	1
+0.0	false	1
+5.0	false	1
+NULL	NULL	1
+
+# a subquery that only compares the outer value answers by equality, as before
+query IIII
+SELECT id,
+	(SELECT count(*) FROM zi i WHERE i.k = o.k),
+	(SELECT count(*) FROM zi i WHERE i.k <= o.k),
+	(SELECT count(*) FROM zi i WHERE i.k IS NOT DISTINCT FROM o.k)
+FROM zo o ORDER BY id
+----
+1	1	1	1
+2	1	2	1
+3	1	1	1
+4	0	0	0
+
+query ITT
+SELECT id, EXISTS (SELECT 1 FROM zi i WHERE i.k = o.k), id IN (SELECT 1 FROM zi i WHERE i.k = o.k) FROM zo o ORDER BY id
+----
+1	true	true
+2	true	false
+3	true	false
+4	false	false
+
+# the inner row's own value
+query IT
+SELECT id, (SELECT signbit(i.k) FROM zi i WHERE i.k = o.k) FROM zo o ORDER BY id
+----
+1	false
+2	false
+3	false
+4	NULL
+
+# FLOAT
+query ITT
+SELECT id, (SELECT signbit(o.k)), (SELECT o.k::VARCHAR) FROM fo o ORDER BY id
+----
+1	false	0.0
+2	false	5.0
+3	true	-0.0
+
+# NaNs of both signs
+query ITT
+SELECT id, (SELECT signbit(o.k)), (SELECT o.k::VARCHAR) FROM no o ORDER BY id
+----
+1	false	nan
+2	false	5.0
+3	true	-nan
+
+# INTERVAL
+query IT
+SELECT id, (SELECT o.k::VARCHAR) FROM io o ORDER BY id
+----
+1	30 days
+2	5 days
+3	1 month
+4	720:00:00
+
+query I
+SELECT id FROM io o WHERE EXISTS (SELECT 1 FROM ii i WHERE i.k = o.k AND o.k::VARCHAR = i.k::VARCHAR) ORDER BY id
+----
+1
+2
+
+query II
+SELECT id, (SELECT count(*) FROM ii i WHERE i.k = o.k) FROM io o ORDER BY id
+----
+1	1
+2	1
+3	1
+4	1
+
+# nested types over DOUBLE
+query ITTT
+SELECT id, (SELECT o.k::VARCHAR), (SELECT o.a::VARCHAR), (SELECT o.u::VARCHAR) FROM so o ORDER BY id
+----
+1	{'d': 0.0, 'i': 1}	[0.0, 1.0]	0.0
+2	{'d': 5.0, 'i': 1}	[5.0, 1.0]	5.0
+3	{'d': -0.0, 'i': 1}	[-0.0, 1.0]	-0.0
+
+query ITT
+SELECT id, (SELECT o.l::VARCHAR), (SELECT o.m::VARCHAR) FROM so o ORDER BY id
+----
+1	[0.0]	{1=0.0}
+2	[5.0]	{1=5.0}
+3	[-0.0]	{1=-0.0}
+
+query ITT
+SELECT id, id IN (SELECT x.id FROM so x WHERE x.l::VARCHAR = o.l::VARCHAR), id IN (SELECT x.id FROM so x WHERE x.m::VARCHAR = o.m::VARCHAR) FROM so o ORDER BY id
+----
+1	true	true
+2	true	true
+3	true	true
+
+endloop
+
+statement ok
+PRAGMA enable_optimizer
