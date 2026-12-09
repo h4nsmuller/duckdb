@@ -1,0 +1,281 @@
+# name: test/sql/order/test_limit_percent_keyword.test
+# description: LIMIT <expression> PERCENT is accepted wherever LIMIT <expression> % is
+# group: [order]
+
+statement ok
+CREATE TABLE integers AS SELECT i FROM range(200) t(i);
+
+# constants: both spellings
+query I
+SELECT count(*) FROM (SELECT i FROM integers LIMIT 25 PERCENT)
+----
+50
+
+query I
+SELECT count(*) FROM (SELECT i FROM integers LIMIT (25) %)
+----
+50
+
+query I
+SELECT count(*) FROM (SELECT i FROM integers LIMIT (25) PERCENT)
+----
+50
+
+query I
+SELECT count(*) FROM (SELECT i FROM integers LIMIT (12.5) percent)
+----
+25
+
+# expressions
+query I
+SELECT count(*) FROM (SELECT i FROM integers LIMIT (20 + 5) %)
+----
+50
+
+query I
+SELECT count(*) FROM (SELECT i FROM integers LIMIT (20 + 5) PERCENT)
+----
+50
+
+query I
+SELECT count(*) FROM (SELECT i FROM integers LIMIT 20 + 5 %)
+----
+50
+
+query I
+SELECT count(*) FROM (SELECT i FROM integers LIMIT 20 + 5 PERCENT)
+----
+50
+
+query I
+SELECT count(*) FROM (SELECT i FROM integers LIMIT (20) + 5 PERCENT)
+----
+50
+
+query I
+SELECT count(*) FROM (SELECT i FROM integers LIMIT (NULL) PERCENT)
+----
+200
+
+# the rows are the first rows
+query I
+SELECT i FROM integers ORDER BY i LIMIT (1 + 1) PERCENT
+----
+0
+1
+2
+3
+
+# subqueries
+query I
+SELECT count(*) FROM (SELECT i FROM integers LIMIT (SELECT 25) %)
+----
+50
+
+query I
+SELECT count(*) FROM (SELECT i FROM integers LIMIT (SELECT 25) PERCENT)
+----
+50
+
+query I
+SELECT count(*) FROM (SELECT i FROM integers LIMIT ((SELECT 25)) PERCENT)
+----
+50
+
+query I
+SELECT count(*) FROM (SELECT i FROM integers LIMIT (SELECT 10 UNION ALL SELECT 20 ORDER BY 1 LIMIT 1) PERCENT)
+----
+20
+
+query I
+SELECT count(*) FROM (SELECT i FROM integers LIMIT (WITH c AS (SELECT 12.5 AS p) SELECT p FROM c) PERCENT)
+----
+25
+
+# a subquery limit without the keyword is still a row count
+query I
+SELECT count(*) FROM (SELECT i FROM integers LIMIT (SELECT 25) + 1)
+----
+26
+
+# other query shapes
+query I
+SELECT count(*) FROM (FROM integers LIMIT (50) PERCENT)
+----
+100
+
+query I
+SELECT count(*) FROM ((SELECT i FROM integers) LIMIT (50) PERCENT)
+----
+100
+
+query I
+SELECT count(*) FROM (SELECT i FROM integers UNION ALL SELECT i FROM integers LIMIT (25) PERCENT)
+----
+100
+
+# OFFSET combinations: the percentage is taken of all rows, then capped by the rows behind the offset
+query I
+SELECT count(*) FROM (SELECT i FROM integers LIMIT (5 + 5) PERCENT OFFSET 10)
+----
+20
+
+query I
+SELECT count(*) FROM (SELECT i FROM integers LIMIT (5 + 5) % OFFSET 10)
+----
+20
+
+query I
+SELECT count(*) FROM (SELECT i FROM integers OFFSET 10 LIMIT (5 + 5) PERCENT)
+----
+20
+
+query I
+SELECT count(*) FROM (SELECT i FROM integers LIMIT (20 + 5) PERCENT OFFSET 190)
+----
+10
+
+query I
+SELECT count(*) FROM (SELECT i FROM integers OFFSET 190 LIMIT (20 + 5) PERCENT)
+----
+10
+
+query II
+SELECT min(i), max(i) FROM (SELECT i FROM integers ORDER BY i LIMIT (SELECT 5) PERCENT OFFSET (SELECT 100))
+----
+100	109
+
+# parameters
+statement ok
+PREPARE p1 AS SELECT count(*) FROM (SELECT i FROM integers LIMIT (?) PERCENT)
+
+query I
+EXECUTE p1(25)
+----
+50
+
+statement ok
+PREPARE p2 AS SELECT count(*) FROM (SELECT i FROM integers LIMIT ? PERCENT)
+
+query I
+EXECUTE p2(25)
+----
+50
+
+statement ok
+PREPARE p3 AS SELECT count(*) FROM (SELECT i FROM integers LIMIT ($1 + $2) PERCENT OFFSET $2)
+
+query I
+EXECUTE p3(20, 5)
+----
+50
+
+statement ok
+PREPARE p4 AS SELECT count(*) FROM (SELECT i FROM integers LIMIT ($1 + $2) % OFFSET $2)
+
+query I
+EXECUTE p4(20, 5)
+----
+50
+
+# both spellings are the same statement: a view prints the same text for them
+statement ok
+CREATE VIEW v_keyword AS SELECT i FROM integers LIMIT (20 + 5) PERCENT
+
+statement ok
+CREATE VIEW v_symbol AS SELECT i FROM integers LIMIT (20 + 5) %
+
+query I
+SELECT replace(sql, 'v_keyword', 'v') FROM duckdb_views() WHERE view_name = 'v_keyword'
+----
+CREATE VIEW v AS SELECT i FROM integers LIMIT ((20 + 5)) %;
+
+query I
+SELECT replace(sql, 'v_symbol', 'v') FROM duckdb_views() WHERE view_name = 'v_symbol'
+----
+CREATE VIEW v AS SELECT i FROM integers LIMIT ((20 + 5)) %;
+
+query I
+SELECT count(*) FROM v_keyword
+----
+50
+
+statement ok
+CREATE VIEW v_subquery AS SELECT i FROM integers LIMIT (SELECT 25) PERCENT OFFSET 3
+
+query I
+SELECT sql FROM duckdb_views() WHERE view_name = 'v_subquery'
+----
+CREATE VIEW v_subquery AS SELECT i FROM integers LIMIT ((SELECT 25)) % OFFSET 3;
+
+query I
+SELECT count(*) FROM v_subquery
+----
+50
+
+# percent is still a name
+query I
+SELECT (1) percent
+----
+1
+
+query I
+SELECT percent FROM (SELECT i FROM integers LIMIT (1)) percent(percent)
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM integers percent LIMIT (50) PERCENT)
+----
+100
+
+# errors that stay errors
+statement error
+SELECT i FROM integers LIMIT (10) OFFSET (5) PERCENT
+----
+Parser Error: syntax error at or near "PERCENT"
+
+statement error
+SELECT i FROM integers LIMIT (10) PERCENT PERCENT
+----
+Parser Error: syntax error at or near "PERCENT"
+
+statement error
+SELECT i FROM integers LIMIT (10) PERCENT %
+----
+Parser Error: syntax error at or near "%"
+
+statement error
+SELECT i FROM integers LIMIT ALL PERCENT
+----
+Parser Error: syntax error at or near "PERCENT"
+
+statement error
+SELECT i FROM integers FETCH FIRST (10) PERCENT ROWS ONLY
+----
+Parser Error: syntax error at or near "PERCENT"
+
+statement error
+SELECT i FROM integers LIMIT (10) PERCENT ROWS
+----
+Parser Error: syntax error at or near "ROWS"
+
+statement error
+SELECT i FROM integers LIMIT (-1) PERCENT
+----
+Limit percent out of range, should be between 0% and 100%
+
+statement error
+SELECT i FROM integers LIMIT (101) PERCENT
+----
+Limit percent out of range, should be between 0% and 100%
+
+statement error
+SELECT i FROM integers LIMIT (i) PERCENT
+----
+Binder Error
+
+statement error
+SELECT (SELECT count(*) FROM (SELECT i FROM integers LIMIT (o.p) PERCENT)) FROM (VALUES (10), (50)) o(p)
+----
+Correlated columns not supported in LIMIT/OFFSET

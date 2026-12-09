@@ -2471,7 +2471,7 @@ RowOrRows <- 'ROW' / 'ROWS'
 LimitValue <- LimitAll / LimitLiteralPercent / LimitExpression
 LimitAll <- 'ALL'
 LimitLiteralPercent <- NumberLiteral 'PERCENT'
-LimitExpression <- Expression '%'?
+LimitExpression <- Expression ('%' / 'PERCENT')?
 FetchClause <- FetchClauseWithoutValue / FetchClauseWithValue
 FetchClauseWithoutValue <- 'FETCH' FirstOrNext RowOrRows 'ONLY'
 FetchClauseWithValue <- 'FETCH' FirstOrNext FetchValue RowOrRows 'ONLY'
