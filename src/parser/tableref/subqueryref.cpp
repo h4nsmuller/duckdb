@@ -1,9 +1,37 @@
 #include "duckdb/parser/tableref/subqueryref.hpp"
 
 #include "duckdb/common/limits.hpp"
+#include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/tableref/expressionlistref.hpp"
 
 namespace duckdb {
+
+//! Returns the VALUES list if the subquery is exactly the select node that the parser makes of a VALUES clause
+static optional_ptr<const ExpressionListRef> GetValuesClause(const SelectStatement &subquery) {
+	if (subquery.node->type != QueryNodeType::SELECT_NODE) {
+		return nullptr;
+	}
+	auto &node = subquery.node->Cast<SelectNode>();
+	if (!node.from_table || node.from_table->type != TableReferenceType::EXPRESSION_LIST) {
+		return nullptr;
+	}
+	if (node.select_list.size() != 1 || !node.select_list[0]->GetAlias().empty() ||
+	    !node.select_list[0]->Equals(StarExpression())) {
+		return nullptr;
+	}
+	if (node.where_clause || !node.groups.group_expressions.empty() || !node.groups.grouping_sets.empty() ||
+	    node.having || node.qualify || node.sample || node.aggregate_handling != AggregateHandling::STANDARD_HANDLING ||
+	    !node.modifiers.empty() || !node.cte_map.map.empty()) {
+		return nullptr;
+	}
+	auto &values = node.from_table->Cast<ExpressionListRef>();
+	if (values.alias != "valueslist" || values.sample || !values.expected_names.empty() ||
+	    !values.column_name_alias.empty()) {
+		return nullptr;
+	}
+	return values;
+}
 
 string SubqueryRef::ToString() const {
 	return ToString(false);
@@ -20,7 +48,14 @@ string SubqueryRef::ToString(bool first_from_item) const {
 	// an unrecorded subquery may have been written with LATERAL, which is a no-op if it is not correlated
 	bool print_lateral = lateral == SubqueryLateralType::EXPLICIT ||
 	                     (lateral == SubqueryLateralType::UNRECORDED && !sample && !first_from_item);
-	string result = string(print_lateral ? "LATERAL " : "") + "(" + subquery->ToString() + ")";
+	string lateral_prefix = print_lateral ? "LATERAL " : "";
+	auto values = GetValuesClause(*subquery);
+	if (values && alias == values->alias && column_name_alias.empty()) {
+		// this is the subquery that the printed form of a VALUES clause, (VALUES ...) AS valueslist, parses to:
+		// print that form again instead of adding one more subquery around it for every print and parse
+		return lateral_prefix + values->ToString() + SampleToString();
+	}
+	string result = lateral_prefix + "(" + subquery->ToString() + ")";
 	return BaseToString(result, column_name_alias);
 }
 
