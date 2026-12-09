@@ -1,0 +1,118 @@
+# name: test/sql/export/export_values_views.test
+# description: Views over VALUES keep their text through EXPORT DATABASE / IMPORT DATABASE
+# group: [export]
+
+statement ok
+BEGIN TRANSACTION
+
+statement ok
+CREATE VIEW v_cte AS WITH c AS (VALUES (1), (2)) SELECT col0 FROM c
+
+statement ok
+CREATE VIEW v_from AS SELECT x, y FROM (VALUES (1, 'a'), (2, 'b')) t(x, y)
+
+statement ok
+CREATE VIEW v_lateral AS SELECT i, x FROM range(2) r(i), LATERAL (VALUES (i), (i + 10)) v(x)
+
+statement ok
+CREATE VIEW v_ordered AS SELECT x FROM (VALUES (2), (1) ORDER BY 1) t(x)
+
+statement ok
+CREATE VIEW v_printed AS SELECT col0 + 1 AS x FROM (VALUES (1), (2)) AS valueslist WHERE col0 > 1
+
+statement ok
+CREATE VIEW v_scalar AS SELECT (VALUES (42)) AS s
+
+statement ok
+CREATE VIEW v_setop AS VALUES (1) UNION ALL VALUES (2)
+
+statement ok
+CREATE VIEW v_values AS VALUES (1), (2)
+
+query I
+SELECT sql FROM duckdb_views() WHERE NOT internal ORDER BY view_name
+----
+CREATE VIEW v_cte AS WITH c AS (SELECT * FROM (VALUES (1), (2)) AS valueslist) SELECT col0 FROM c;
+CREATE VIEW v_from AS SELECT x, y FROM (SELECT * FROM (VALUES (1, 'a'), (2, 'b')) AS valueslist) AS t(x, y);
+CREATE VIEW v_lateral AS SELECT i, x FROM "range"(2) AS r(i) , LATERAL (SELECT * FROM (VALUES (i), ((i + 10))) AS valueslist) AS v(x);
+CREATE VIEW v_ordered AS SELECT x FROM (SELECT * FROM (VALUES (2), (1)) AS valueslist ORDER BY 1) AS t(x);
+CREATE VIEW v_printed AS SELECT (col0 + 1) AS x FROM (VALUES (1), (2)) AS valueslist WHERE (col0 > 1);
+CREATE VIEW v_scalar AS SELECT (SELECT * FROM (VALUES (42)) AS valueslist) AS s;
+CREATE VIEW v_setop AS (SELECT * FROM (VALUES (1)) AS valueslist) UNION ALL (SELECT * FROM (VALUES (2)) AS valueslist);
+CREATE VIEW v_values AS SELECT * FROM (VALUES (1), (2)) AS valueslist;
+
+statement ok
+EXPORT DATABASE '{TEST_DIR}/export_values_views_1'
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN TRANSACTION
+
+statement ok
+IMPORT DATABASE '{TEST_DIR}/export_values_views_1'
+
+# the imported views have the same text: no subquery is added around the VALUES clause
+query I
+SELECT sql FROM duckdb_views() WHERE NOT internal ORDER BY view_name
+----
+CREATE VIEW v_cte AS WITH c AS (SELECT * FROM (VALUES (1), (2)) AS valueslist) SELECT col0 FROM c;
+CREATE VIEW v_from AS SELECT x, y FROM (SELECT * FROM (VALUES (1, 'a'), (2, 'b')) AS valueslist) AS t(x, y);
+CREATE VIEW v_lateral AS SELECT i, x FROM "range"(2) AS r(i) , LATERAL (SELECT * FROM (VALUES (i), ((i + 10))) AS valueslist) AS v(x);
+CREATE VIEW v_ordered AS SELECT x FROM (SELECT * FROM (VALUES (2), (1)) AS valueslist ORDER BY 1) AS t(x);
+CREATE VIEW v_printed AS SELECT (col0 + 1) AS x FROM (VALUES (1), (2)) AS valueslist WHERE (col0 > 1);
+CREATE VIEW v_scalar AS SELECT (SELECT * FROM (VALUES (42)) AS valueslist) AS s;
+CREATE VIEW v_setop AS (SELECT * FROM (VALUES (1)) AS valueslist) UNION ALL (SELECT * FROM (VALUES (2)) AS valueslist);
+CREATE VIEW v_values AS SELECT * FROM (VALUES (1), (2)) AS valueslist;
+
+statement ok
+EXPORT DATABASE '{TEST_DIR}/export_values_views_2'
+
+statement ok
+ROLLBACK
+
+statement ok
+IMPORT DATABASE '{TEST_DIR}/export_values_views_2'
+
+query I
+SELECT sql FROM duckdb_views() WHERE NOT internal ORDER BY view_name
+----
+CREATE VIEW v_cte AS WITH c AS (SELECT * FROM (VALUES (1), (2)) AS valueslist) SELECT col0 FROM c;
+CREATE VIEW v_from AS SELECT x, y FROM (SELECT * FROM (VALUES (1, 'a'), (2, 'b')) AS valueslist) AS t(x, y);
+CREATE VIEW v_lateral AS SELECT i, x FROM "range"(2) AS r(i) , LATERAL (SELECT * FROM (VALUES (i), ((i + 10))) AS valueslist) AS v(x);
+CREATE VIEW v_ordered AS SELECT x FROM (SELECT * FROM (VALUES (2), (1)) AS valueslist ORDER BY 1) AS t(x);
+CREATE VIEW v_printed AS SELECT (col0 + 1) AS x FROM (VALUES (1), (2)) AS valueslist WHERE (col0 > 1);
+CREATE VIEW v_scalar AS SELECT (SELECT * FROM (VALUES (42)) AS valueslist) AS s;
+CREATE VIEW v_setop AS (SELECT * FROM (VALUES (1)) AS valueslist) UNION ALL (SELECT * FROM (VALUES (2)) AS valueslist);
+CREATE VIEW v_values AS SELECT * FROM (VALUES (1), (2)) AS valueslist;
+
+query II
+SELECT * FROM v_from ORDER BY ALL
+----
+1	a
+2	b
+
+query II
+SELECT * FROM v_lateral ORDER BY ALL
+----
+0	0
+0	10
+1	1
+1	11
+
+query I
+SELECT * FROM v_printed
+----
+3
+
+query I
+SELECT * FROM v_values ORDER BY ALL
+----
+1
+2
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE v_values)
+----
+col0	INTEGER
